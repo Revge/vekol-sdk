@@ -60,9 +60,13 @@ class AsyncWSConn:
         from websockets.exceptions import ConnectionClosed
 
         try:
+            # The library's return type differs between its versions; pin it here.
+            message: Union[str, bytes]
             if timeout is None:
-                return await self._ws.recv()  # type: ignore[no-any-return]
-            return await asyncio.wait_for(self._ws.recv(), timeout)
+                message = await self._ws.recv()
+            else:
+                message = await asyncio.wait_for(self._ws.recv(), timeout)
+            return message
         except ConnectionClosed as exc:
             raise closed_from(exc) from None
         except (asyncio.TimeoutError, TimeoutError):
