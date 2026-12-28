@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # 22.04 still offers Python 3.9, the oldest version the package supports.
+    runs-on: ubuntu-22.04
     strategy:
       matrix:
         python: ['3.9', '3.12']
