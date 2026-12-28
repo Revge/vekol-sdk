@@ -1,11 +1,11 @@
-<p align="center">
-  <a href="https://vekol.krd">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo-white.png">
-      <img src="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo.png" alt="Vekol" width="260">
-    </picture>
-  </a>
-</p>
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/vekol-white.svg">
+  <img src="assets/vekol-black.svg" alt="Vekol" width="300">
+</picture>
+
+</div>
 
 # Vekol SDKs
 
