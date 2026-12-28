@@ -468,8 +468,8 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       title: 'Vekol: dub a video or audio file',
       description:
         'Start dubbing a video or audio file (up to 15 minutes, 500 MB) from an allowed folder into another language: the ' +
-        'speech is spoken again in the target language, music and effects are kept. EXPENSIVE — SPENDS CREDITS: 40 per ' +
-        'started minute (a 10-minute video costs 400); refunded in full if the dub fails. Voices of the people in the file ' +
+        'speech is spoken again in the target language, music and effects are kept. EXPENSIVE — SPENDS CREDITS: 150 per ' +
+        'started minute (a 10-minute video costs 1,500); refunded in full if the dub fails. Voices of the people in the file ' +
         'are cloned, so rightsAccepted is a legal statement by the user — ask the user first. Returns at once with a job id; ' +
         'poll vekol_dub_status (every 15–30 seconds), then vekol_dub_download.',
       input: {

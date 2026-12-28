@@ -82,7 +82,7 @@ export class Dub {
 
   /**
    * Start a dub of a video or audio file (up to 15 minutes). Returns at once; follow it with
-   * `wait()` or `get()`. 40 credits per started minute, refunded in full if the dub fails.
+   * `wait()` or `get()`. 150 credits per started minute, refunded in full if the dub fails.
    * Needs a key with the `tts` scope.
    */
   async create(file: FileInput, opts: DubCreateOptions): Promise<DubJob & Credits> {

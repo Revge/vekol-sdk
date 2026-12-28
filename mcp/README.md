@@ -71,7 +71,7 @@ Give the server a key of its own with only the scopes you need, so you can revok
 | `vekol_subtitles_status` | Progress of a subtitle job | free |
 | `vekol_subtitles_get` | Read a finished track as srt, vtt, txt or json (inline when short, else saved) | free |
 | `vekol_subtitles_translate` | Add a language to a finished job | 3 per minute |
-| `vekol_dub_create` | Start dubbing a video/audio file (≤ 15 min, ≤ 500 MB) into another language | 40 per minute |
+| `vekol_dub_create` | Start dubbing a video/audio file (≤ 15 min, ≤ 500 MB) into another language | 150 per minute |
 | `vekol_dub_status` | Progress of a dub | free |
 | `vekol_dub_download` | Save the finished dub into the output folder | free |
 
