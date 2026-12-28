@@ -19,8 +19,12 @@ new one — do not wait for our answer.
   only, for tests).
 - Redirects are refused on every request (`redirect: 'error'`), so the header cannot be carried
   to another host.
-- Signed download links (`dub.download`) must be https, and get the `Authorization` header only
-  when they point at the API's own origin.
+- Result files (`dub.download`) are fetched only from the API's own host, or a host you named
+  in `downloadHosts`; over https (plain http only when the base URL itself is a local test
+  server); never with credentials in the link. The `Authorization` header goes to the API's
+  own origin only.
+- `maxCredits` puts a hard limit on what one call may cost; the server enforces it on the real
+  price and charges nothing above it.
 - In a browser the client refuses to be built with a key unless `dangerouslyAllowBrowser: true`
   is passed. For live speech-to-text in a browser, use a one-time token made by your server.
 - Messages from the live speech-to-text server are parsed as data only: each must be a JSON

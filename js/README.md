@@ -165,6 +165,7 @@ Everything thrown is a `VekolError` with `status` and `code` where they exist.
 | `AuthenticationError` | 401 — missing, wrong or revoked key |
 | `PermissionDeniedError` | 403 — the key lacks the scope, or the IP is not allowed |
 | `InsufficientCreditsError` | 402 — not enough credits |
+| `MaxCreditsExceededError` | 402 `MAX_CREDITS_EXCEEDED` — the call would cost more than your `maxCredits`; nothing was charged; `.credits` is the price |
 | `RateLimitError` | 429 — `retryAfter` in seconds |
 | `EngineWarmingError` | 503 `{warming:true}` — an engine is starting (about 2 minutes) |
 | `BadRequestError` | 400 / 413 / 422 — the request is wrong or too large |
@@ -180,6 +181,19 @@ Every method takes `timeoutMs` (one attempt; default 120 s, 10 minutes for uploa
 (an `AbortSignal`) and `maxRetries` (default 2). Client-wide: `new Vekol({ timeoutMs, maxRetries,
 warmingMaxWaitMs })`.
 
+**A spending limit per call.** Every call that costs credits takes `maxCredits` (a whole number
+above 0). It is sent as `X-Vekol-Max-Credits`; the server works out the real price — it measures
+the audio or video itself — and if that is higher it charges nothing and the call throws
+`MaxCreditsExceededError`:
+
+```ts
+try {
+  await vekol.dub.create('./clip.mp4', { target: 'ckb', rightsAccepted: true, maxCredits: 600 });
+} catch (err) {
+  if (err instanceof MaxCreditsExceededError) console.log(`would cost ${err.credits} credits`);
+}
+```
+
 **The retry rule.** The SDK retries by itself, with exponential backoff and jitter, only when
 doing so cannot charge you twice:
 
@@ -189,7 +203,7 @@ doing so cannot charge you twice:
 | 503 engine warming | retried, for up to `warmingMaxWaitMs` (default 3 minutes) | retried |
 | request never left this machine (DNS failure, connection refused, connect timeout) | retried | retried |
 | connection dropped, our timeout, any other 5xx | **not retried** | retried |
-| 400, 401, 402, 403, 404, 413, a redirect | never | never |
+| 400, 401, 402 (also over `maxCredits`), 403, 404, 413, a redirect | never | never |
 
 The rate limiter and the engine check answer before any work is done, so those are safe to send
 again. After a dropped connection, a timeout or a 5xx the server may already have accepted a
@@ -201,8 +215,11 @@ job: look (`list()`, your balance) and decide. The API refunds failed work on it
 - The key is read from `apiKey` or `VEKOL_API_KEY`, kept in a private field, and masked
   (`vk_live_…abcd`) in `toString()`, `JSON.stringify`, `console.log` and error messages.
 - `baseURL` must be https (http only for localhost). Redirects are refused. The key is sent
-  only to the API's own origin — a signed download link on another host never sees it — and is
-  never put in a URL.
+  only to the API's own origin and is never put in a URL.
+- A result file (`dub.download`) is fetched only from the API's own host, over https — a link
+  in a server answer cannot send the SDK to another machine. If your files are served from
+  another host, name it: `new Vekol({ downloadHosts: ['files.example.com'] })` (that host
+  never sees the key).
 - In a browser, building the client with a key throws unless you pass
   `dangerouslyAllowBrowser: true`. Do not ship keys to browsers; proxy through your server.
 - Text coming back from the API (transcripts, OCR, subtitles) is data made from your users'

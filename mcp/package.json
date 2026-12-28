@@ -31,7 +31,8 @@
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "THIRD_PARTY_LICENSES.md"
   ],
   "engines": {
     "node": ">=20"
@@ -46,16 +47,14 @@
     "test": "node --test test/*.test.mjs",
     "prepack": "npm run build"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.3",
-    "zod": "^4.6.7"
-  },
   "devDependencies": {
-    "@types/node": "^20.19.0",
-    "tsup": "^8.5.0",
-    "typescript": "^5.9.0"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@types/node": "20.19.43",
+    "tsup": "8.5.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
   },
   "overrides": {
-    "esbuild": "^0.28.2"
+    "esbuild": "0.28.2"
   }
 }

@@ -11,6 +11,7 @@ import {
   BadRequestError,
   EngineWarmingError,
   InsufficientCreditsError,
+  MaxCreditsExceededError,
   NotFoundError,
   PermissionDeniedError,
   RateLimitError,
@@ -353,6 +354,73 @@ test('voices: design a voice; the built-in list', async () => {
   assert.equal(VOICES.length, 53);
   assert.equal(client().voices.list({ language: 'ckb' }).length, 13);
   assert.equal(new Set(VOICES.map((v) => v.id)).size, 53);
+});
+
+test('maxCredits: every paid call carries X-Vekol-Max-Credits; free calls and reads never do', async () => {
+  const seen = {};
+  const note = (name, status, data) => route(name, ({ req, res, json }) => {
+    seen[name] = req.headers['x-vekol-max-credits'];
+    if (name.startsWith('POST /v1/tts')) return res.writeHead(200, { 'content-type': 'audio/wav' }).end('a');
+    json(status, ok(data));
+  });
+  note('POST /v1/tts', 200);
+  note('POST /v1/tts/stream', 200);
+  note('POST /v1/voices', 201, { id: 1, name: 'n', type: 'design' });
+  note('POST /v1/stt', 200, { text: '', durationMs: 0 });
+  note('POST /v1/stt/realtime', 200, { text: '', durationMs: 0 });
+  note('POST /v1/translate', 200, { result: '' });
+  note('POST /v1/spell', 200, { result: '' });
+  note('POST /v1/grammar', 200, { result: '' });
+  note('POST /v1/ocr', 200, { result: '' });
+  note('POST /v1/subtitles', 202, { id: 's' });
+  note('POST /v1/subtitles/s/translate', 202, { id: 's' });
+  note('POST /v1/dub', 201, { id: 'd' });
+  note('GET /v1/dub/d', 200, { id: 'd' });
+  note('PUT /v1/dub/d/lines', 200, { id: 'd' });
+  note('POST /v1/stt/stream/token', 200, { token: 't', expiresIn: 60, url: '' });
+  note('POST /v1/dub/uploads', 200, { uploadId: 'u', chunkSize: 8 * 1024 * 1024 });
+  note('POST /v1/dub/uploads/u/chunk', 200, { received: 4 });
+  const c = client();
+  const o = { maxCredits: 25 };
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  await c.tts.create({ text: 'a', ...o });
+  await (await c.tts.stream({ text: 'a', ...o })).stream.cancel();
+  await c.voices.create({ name: 'n', ...o });
+  await c.stt.transcribe(bytes, o);
+  await c.stt.realtime(bytes, o);
+  await c.translate({ text: 'a', target: 'en', ...o });
+  await c.spell('a', o);
+  await c.grammar('a', o);
+  await c.ocr(bytes, o);
+  await c.subtitles.create(bytes, { filename: 'a.mp4', ...o });
+  await c.subtitles.translate('s', 'en', o);
+  await c.dub.create(bytes, { filename: 'a.mp4', target: 'ckb', rightsAccepted: true, chunked: true, ...o });
+  await c.dub.get('d', o);
+  await c.dub.updateLines('d', [{ id: 1, text: 'x' }], o);
+  await c.stt.createStreamToken(o);
+  const paid = ['POST /v1/tts', 'POST /v1/tts/stream', 'POST /v1/voices', 'POST /v1/stt', 'POST /v1/translate', 'POST /v1/spell', 'POST /v1/grammar', 'POST /v1/ocr', 'POST /v1/subtitles', 'POST /v1/subtitles/s/translate', 'POST /v1/dub'];
+  for (const [name, value] of Object.entries(seen)) assert.equal(value, paid.includes(name) ? '25' : undefined, name);
+  assert.equal(Object.keys(seen).length, 17);
+
+  await c.spell('a'); // not set → no header
+  assert.equal(seen['POST /v1/spell'], undefined);
+  for (const bad of [0, -5, 1.5, NaN, Infinity, '10']) {
+    await assert.rejects(() => c.spell('a', { maxCredits: bad }), /maxCredits must be a whole number above 0/);
+  }
+});
+
+test('a 402 over the cap is MaxCreditsExceededError with the price; a plain 402 stays InsufficientCreditsError', async () => {
+  route('POST /v1/translate', ({ json }) => json(402, { success: false, message: 'This call would cost 50 credits, above your limit of 10', errorCode: 'MAX_CREDITS_EXCEEDED', credits: 50 }));
+  const before = stub.count('POST /v1/translate');
+  const err = await client().translate({ text: 'a', target: 'en', maxCredits: 10 }).catch((e) => e);
+  assert.ok(err instanceof MaxCreditsExceededError);
+  assert.ok(!(err instanceof InsufficientCreditsError));
+  assert.deepEqual([err.status, err.code, err.credits], [402, 'MAX_CREDITS_EXCEEDED', 50]);
+  assert.equal(stub.count('POST /v1/translate') - before, 1, 'never retried');
+
+  route('POST /v1/translate', ({ json }) => json(402, { success: false, message: 'Not enough credits', errorCode: 'INSUFFICIENT_CREDITS' }));
+  const plain = await client().translate({ text: 'a', target: 'en', maxCredits: 10 }).catch((e) => e);
+  assert.ok(plain instanceof InsufficientCreditsError && !(plain instanceof MaxCreditsExceededError));
 });
 
 test('the CommonJS build loads and works', async () => {

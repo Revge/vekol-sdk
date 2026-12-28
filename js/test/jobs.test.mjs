@@ -189,7 +189,7 @@ test('dub: lines, updateLines (never sent twice), delete', async () => {
   await c.dub.delete('d1');
 });
 
-test('download: the key goes to the API origin only; plain http elsewhere is refused', async () => {
+test('download: only the API host (or downloadHosts); the key goes to the API origin only', async () => {
   const cdn = await startStub({ 'GET /file.mp4': ({ res }) => res.writeHead(200, { 'content-type': 'video/mp4' }).end('CDN') });
   try {
     route('GET /api/dub/d1/file', ({ url, res }) => {
@@ -208,15 +208,33 @@ test('download: the key goes to the API origin only; plain http elsewhere is ref
     assert.equal(streamed.size, 5);
     assert.equal(await new Response(streamed.stream).text(), 'VIDEO');
 
-    // Another origin (here: another local port) gets no Authorization header.
-    const other = await c.dub.download(`${cdn.url.replace('127.0.0.1', 'localhost')}/file.mp4`);
+    // A link to any other host is refused before a single byte is requested — whether it
+    // came in a job from the server or was passed in by hand.
+    const elsewhere = `${cdn.url.replace('127.0.0.1', 'localhost')}/file.mp4`;
+    route('GET /v1/dub/evil', ({ json }) => json(200, ok({ id: 'evil', status: 'done', fileUrl: elsewhere })));
+    for (const from of ['evil', elsewhere, { fileUrl: elsewhere }, 'https://files.example.com/a.mp4', 'https://169.254.169.254/latest/meta-data', { fileUrl: 'file:///etc/passwd' }, { fileUrl: `https://user:pw@127.0.0.1:${stub.port}/x` }]) {
+      await assert.rejects(() => c.dub.download(from), /unexpected host|user name or password/, JSON.stringify(from));
+      await assert.rejects(() => c.dub.downloadStream(from), /unexpected host|user name or password/);
+    }
+    assert.equal(cdn.requests.length, 0);
+
+    // An explicitly allowed extra host works, and never sees the key.
+    const allowed = client({ downloadHosts: ['localhost'] });
+    const other = await allowed.dub.download(elsewhere);
     assert.equal(Buffer.from(other.data).toString(), 'CDN');
     assert.equal(cdn.requests.length, 1);
     assert.equal(cdn.requests[0].headers.authorization, undefined);
     assert.ok(!JSON.stringify(cdn.requests[0].headers).includes('SECRET'));
 
-    await assert.rejects(() => c.dub.download('http://files.example.com/a.mp4'), /https/);
-    await assert.rejects(() => c.dub.download({ fileUrl: 'file:///etc/passwd' }), /https/);
+    // Plain http is only for a local base URL: a real (https) client refuses it everywhere.
+    const real = new Vekol({ apiKey: KEY, downloadHosts: ['localhost', 'files.example.com'] });
+    await assert.rejects(() => real.dub.download('http://localhost:9/a.mp4'), /unencrypted/);
+    await assert.rejects(() => real.dub.download('http://files.example.com/a.mp4'), /unencrypted/);
+    await assert.rejects(() => real.dub.download('http://api.vekol.krd/a.mp4'), /unencrypted/);
+    await assert.rejects(() => allowed.dub.download({ fileUrl: 'ftp://localhost/a.mp4' }), /unencrypted/);
+    for (const bad of [['https://x.com'], ['x.com/path'], ['x.com:8080'], 'x.com', [7]]) {
+      assert.throws(() => client({ downloadHosts: bad }), /downloadHosts/);
+    }
     await assert.rejects(() => c.dub.download('d0'), /no file yet/);
   } finally {
     await cdn.close();

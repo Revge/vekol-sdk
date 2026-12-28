@@ -1,4 +1,4 @@
-import { type APIClient, type Credits, type RequestOptions } from '../core.js';
+import { type APIClient, type Credits, type RequestOptions, pickOptions } from '../core.js';
 import { VekolError } from '../errors.js';
 import { type FileInput, type FileOptions, openSource, sourceToBlob } from '../files.js';
 
@@ -15,9 +15,6 @@ export interface TranslateParams extends RequestOptions {
   source?: string;
 }
 
-function options({ timeoutMs, signal, maxRetries }: RequestOptions = {}): RequestOptions {
-  return { timeoutMs, signal, maxRetries };
-}
 
 function needText(text: unknown): asserts text is string {
   if (typeof text !== 'string' || !text.trim()) throw new VekolError('"text" is required');
@@ -34,7 +31,8 @@ async function textCall(
     path,
     json,
     safeToRepeat: false,
-    options: options(opts),
+    paid: true,
+    options: pickOptions(opts),
   });
   return { result: typeof data?.result === 'string' ? data.result : '', ...credits };
 }
@@ -83,7 +81,8 @@ export async function ocr(
         return form;
       },
       safeToRepeat: false,
-      options: options(opts),
+      paid: true,
+      options: pickOptions(opts),
     });
     return { result: typeof data?.result === 'string' ? data.result : '', ...credits };
   } finally {

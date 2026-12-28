@@ -5,6 +5,7 @@ import {
   BadRequestError,
   EngineWarmingError,
   InsufficientCreditsError,
+  MaxCreditsExceededError,
   NotFoundError,
   PermissionDeniedError,
   RateLimitError,
@@ -57,6 +58,11 @@ export interface VekolOptions {
    * (503 `{warming:true}`; nothing is charged for those answers). Default 180 000; 0 = do not wait.
    */
   warmingMaxWaitMs?: number;
+  /**
+   * Extra host names a job's result file may be downloaded from. By default only the API's
+   * own host is accepted, so a link in a server answer can never send the SDK elsewhere.
+   */
+  downloadHosts?: string[];
   /** A `fetch` to use instead of the global one. */
   fetch?: typeof fetch;
   /**
@@ -79,6 +85,18 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Overrides the client's `maxRetries` for this call. */
   maxRetries?: number;
+  /**
+   * The most this call may cost, in credits (a whole number above 0). It is sent as
+   * `X-Vekol-Max-Credits`: if the real price is higher the server charges nothing and the
+   * call fails with `MaxCreditsExceededError`. Only calls that cost credits send it.
+   */
+  maxCredits?: number;
+}
+
+/** The per-call settings out of a larger options object. @internal */
+export function pickOptions(options: RequestOptions | undefined): RequestOptions {
+  const { timeoutMs, signal, maxRetries, maxCredits } = options ?? {};
+  return { timeoutMs, signal, maxRetries, maxCredits };
 }
 
 /** What a call cost and what is left — from the `X-Vekol-Credits-*` headers. */
@@ -107,6 +125,8 @@ export interface CallSpec {
    * (reads, deletes, upload pieces, free calls). False for every call that spends credits.
    */
   safeToRepeat: boolean;
+  /** This call costs credits: it carries `X-Vekol-Max-Credits` when `maxCredits` is set. */
+  paid?: boolean;
   /** Hand back the body as a stream instead of reading it. */
   stream?: boolean;
   defaultTimeoutMs?: number;
@@ -226,6 +246,9 @@ export class APIClient {
   readonly #fetch: typeof fetch;
   readonly #WebSocket: WebSocketConstructor | undefined;
   readonly #origin: string;
+  readonly #host: string;
+  readonly #local: boolean;
+  readonly #downloadHosts: Set<string>;
   readonly baseURL: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
@@ -269,6 +292,13 @@ export class APIClient {
     const base = assertSecureUrl(options.baseURL ?? DEFAULT_BASE_URL, 'baseURL');
     if (base.search || base.hash) throw new VekolError('baseURL must not have a query or fragment');
     this.#origin = base.origin;
+    this.#host = base.hostname.toLowerCase();
+    this.#local = isLocalHost(base.hostname);
+    const extra = options.downloadHosts ?? [];
+    if (!Array.isArray(extra) || extra.some((h) => typeof h !== 'string' || !/^[A-Za-z0-9.-]{1,253}$/.test(h))) {
+      throw new VekolError('downloadHosts must be a list of host names (no scheme, port or path)');
+    }
+    this.#downloadHosts = new Set(extra.map((h) => h.toLowerCase()));
     this.baseURL = base.origin + base.pathname.replace(/\/+$/, '');
 
     const fetchImpl = options.fetch ?? (globalThis as { fetch?: typeof fetch }).fetch;
@@ -347,8 +377,8 @@ export class APIClient {
 
   #urlFor(spec: CallSpec): { url: string; auth: boolean; label: string } {
     if (spec.url !== undefined) {
-      const url = assertSecureUrl(spec.url, 'The file URL');
-      // A signed link on another host must never see the API key.
+      const url = this.#downloadUrl(spec.url);
+      // Only the API's own origin ever sees the API key.
       return { url: url.href, auth: url.origin === this.#origin, label: url.origin + url.pathname };
     }
     const url = new URL(this.baseURL + (spec.path ?? ''));
@@ -358,12 +388,45 @@ export class APIClient {
     return { url: url.href, auth: true, label: spec.path ?? '' };
   }
 
+  /**
+   * Check a file link that came from a server answer before fetching it: only the API's own
+   * host (or one named in `downloadHosts`), no credentials in it, https — plain http only
+   * when the base URL itself is a local test server and the link is local too.
+   */
+  #downloadUrl(raw: unknown): URL {
+    if (typeof raw !== 'string' || !raw) throw new VekolError('There is no file link to download');
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new VekolError('The file link is not a valid URL');
+    }
+    const host = url.hostname.toLowerCase();
+    if (!host || (host !== this.#host && !this.#downloadHosts.has(host))) {
+      throw new VekolError(
+        `Refusing to download from an unexpected host (${host || 'none'}). ` +
+          'Pass downloadHosts: [...] to the client to allow it.',
+      );
+    }
+    if (url.username || url.password) {
+      throw new VekolError('Refusing a file link that carries a user name or password');
+    }
+    const plainOk = url.protocol === 'http:' && isLocalHost(url.hostname) && this.#local;
+    if (url.protocol !== 'https:' && !plainOk) {
+      throw new VekolError('Refusing to download over an unencrypted connection');
+    }
+    return url;
+  }
+
   /** One request with the retry rule applied. Throws a VekolError for every failure. @internal */
   async _call(spec: CallSpec): Promise<RawResponse> {
     const opts = spec.options ?? {};
     const maxRetries = Math.floor(positive(opts.maxRetries, this.maxRetries, 'maxRetries', true));
     const timeoutMs = positive(opts.timeoutMs, spec.defaultTimeoutMs ?? this.timeoutMs, 'timeoutMs');
     const target = this.#urlFor(spec);
+    if (opts.maxCredits !== undefined && (!Number.isSafeInteger(opts.maxCredits) || opts.maxCredits < 1)) {
+      throw new VekolError('maxCredits must be a whole number above 0');
+    }
     const warmingDeadline = Date.now() + this.warmingMaxWaitMs;
     let retries = 0;
     let warmingWaits = 0;
@@ -435,6 +498,9 @@ export class APIClient {
       }
       headers['Authorization'] = `Bearer ${this.#apiKey}`;
     }
+    if (spec.paid && spec.options?.maxCredits !== undefined) {
+      headers['X-Vekol-Max-Credits'] = String(spec.options.maxCredits);
+    }
     let body: BodyInit | undefined;
     if (spec.json !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -498,11 +564,13 @@ export class APIClient {
     let message = '';
     let code: string | undefined;
     let warming = false;
+    let wouldCost: number | undefined;
     try {
       const text = (await res.text()).slice(0, MAX_ERROR_BODY);
       const parsed: unknown = JSON.parse(text);
       if (parsed !== null && typeof parsed === 'object') {
-        const body = parsed as { message?: unknown; errorCode?: unknown; warming?: unknown };
+        const body = parsed as { message?: unknown; errorCode?: unknown; warming?: unknown; credits?: unknown };
+        if (typeof body.credits === 'number' && Number.isFinite(body.credits)) wouldCost = body.credits;
         if (typeof body.message === 'string') message = body.message;
         if (typeof body.errorCode === 'string') code = body.errorCode.slice(0, 64);
         warming = body.warming === true;
@@ -516,7 +584,9 @@ export class APIClient {
       case 401:
         return new AuthenticationError(message, init);
       case 402:
-        return new InsufficientCreditsError(message, init);
+        return code === 'MAX_CREDITS_EXCEEDED'
+          ? new MaxCreditsExceededError(message, { ...init, credits: wouldCost })
+          : new InsufficientCreditsError(message, init);
       case 403:
         return new PermissionDeniedError(message, init);
       case 404:

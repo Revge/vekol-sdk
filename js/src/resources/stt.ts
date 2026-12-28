@@ -1,4 +1,4 @@
-import { type APIClient, type Credits, type RequestOptions, isBrowser } from '../core.js';
+import { type APIClient, type Credits, type RequestOptions, pickOptions, isBrowser } from '../core.js';
 import { VekolError } from '../errors.js';
 import { type FileInput, type FileOptions, openSource, sourceToBlob } from '../files.js';
 import { SttStream } from '../realtime.js';
@@ -36,9 +36,6 @@ export interface SttStreamParams {
   token?: string;
 }
 
-function pick({ timeoutMs, signal, maxRetries }: RequestOptions = {}): RequestOptions {
-  return { timeoutMs, signal, maxRetries };
-}
 
 export class Stt {
   constructor(private readonly client: APIClient) {}
@@ -62,7 +59,8 @@ export class Stt {
           return form;
         },
         safeToRepeat,
-        options: pick(opts),
+        paid: !safeToRepeat,
+        options: pickOptions(opts),
       });
       return {
         text: typeof data?.text === 'string' ? data.text : '',
@@ -99,7 +97,7 @@ export class Stt {
       method: 'POST',
       path: '/v1/stt/stream/token',
       safeToRepeat: true, // free; an unused token simply expires
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     if (typeof data?.token !== 'string' || !data.token) {
       throw new VekolError('The server did not return a token');

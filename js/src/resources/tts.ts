@@ -1,4 +1,4 @@
-import { type APIClient, type Credits, type RequestOptions, creditsFrom } from '../core.js';
+import { type APIClient, type Credits, type RequestOptions, pickOptions, creditsFrom } from '../core.js';
 import { VekolError } from '../errors.js';
 import { VOICES, type BuiltInVoice } from '../voices-catalog.js';
 
@@ -50,9 +50,6 @@ function body(params: TtsParams & { format?: string }): Record<string, unknown> 
   };
 }
 
-function pick({ timeoutMs, signal, maxRetries }: RequestOptions): RequestOptions {
-  return { timeoutMs, signal, maxRetries };
-}
 
 export class Tts {
   constructor(private readonly client: APIClient) {}
@@ -65,7 +62,8 @@ export class Tts {
       json: body(params),
       accept: 'audio/wav, application/json',
       safeToRepeat: false,
-      options: pick(params),
+      paid: true,
+      options: pickOptions(params),
     });
     const ms = Number(res.headers.get('x-duration-ms') ?? NaN);
     return {
@@ -89,8 +87,9 @@ export class Tts {
       json: body(params),
       accept: 'audio/*, application/json',
       safeToRepeat: false,
+      paid: true,
       stream: true,
-      options: pick(params),
+      options: pickOptions(params),
     });
     const rate = Number(res.headers.get('x-vekol-sample-rate') ?? NaN);
     return {
@@ -132,7 +131,8 @@ export class Voices {
       path: '/v1/voices',
       json: { name, gender, age, pitch, accent },
       safeToRepeat: false,
-      options: pick(params),
+      paid: true,
+      options: pickOptions(params),
     });
     return { ...data, ...credits };
   }

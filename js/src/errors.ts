@@ -22,6 +22,21 @@ export class PermissionDeniedError extends VekolError {}
 /** 402 — the organization does not have enough credits. */
 export class InsufficientCreditsError extends VekolError {}
 
+/**
+ * 402 `MAX_CREDITS_EXCEEDED` — the call would cost more than the `maxCredits` you set.
+ * Nothing was charged. `credits` is what it would have cost.
+ */
+export class MaxCreditsExceededError extends VekolError {
+  readonly credits: number | undefined;
+  constructor(
+    message: string,
+    init: { status?: number; code?: string; credits?: number; cause?: unknown } = {},
+  ) {
+    super(message, init);
+    this.credits = init.credits;
+  }
+}
+
 /** 429 — too many requests. `retryAfter` is in seconds when the server said so. */
 export class RateLimitError extends VekolError {
   readonly retryAfter: number | undefined;

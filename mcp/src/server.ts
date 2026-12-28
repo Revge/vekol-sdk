@@ -1,5 +1,3 @@
-import { unlink } from 'node:fs/promises';
-
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
@@ -8,6 +6,7 @@ import {
   GuardError,
   PRICES,
   READ_RULES,
+  Session,
   SpendGuard,
   byChars,
   byMinutes,
@@ -18,6 +17,7 @@ import { probeSeconds } from './media.js';
 import {
   EngineWarmingError,
   InsufficientCreditsError,
+  MaxCreditsExceededError,
   NotFoundError,
   PermissionDeniedError,
   RateLimitError,
@@ -31,8 +31,6 @@ export const SERVER_VERSION = '0.1.0';
 
 /** Text longer than this is saved to a file instead of being returned inline. */
 const INLINE_CHARS = 20_000;
-const MAX_SPEECH_BYTES = 300 * 1024 * 1024;
-const MAX_DUB_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
  * IMPORTANT — untrusted text. Everything the API returns that came out of a user's file
@@ -58,8 +56,12 @@ export interface ServerDeps {
 }
 
 export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
-  const vekol = new Vekol({ apiKey: config.apiKey, baseURL: config.baseURL });
+  // No waiting inside a tool call: an engine that is warming up is reported at once (the
+  // assistant can ask again), and a failed read is tried once more at most. No downloadHosts:
+  // result files are fetched from the API's own host only.
+  const vekol = new Vekol({ apiKey: config.apiKey, baseURL: config.baseURL, warmingMaxWaitMs: 0, maxRetries: 1 });
   const guard = new SpendGuard(config.maxCreditsPerCall, config.maxCreditsPerSession);
+  const session = new Session(config.maxOutputBytes);
   const masked = maskKey(config.apiKey);
   /** Last line of defence: the key can never leave in a tool result or a log line. */
   const scrub = (s: string): string => s.split(config.apiKey).join(masked);
@@ -85,6 +87,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
 
   function failure(tool: string, err: unknown): Result {
     let message: string;
+    const booked = err instanceof Error ? uncertain.get(err) : undefined;
     if (err instanceof GuardError) message = err.message;
     else if (err instanceof VekolError) {
       message = `${err.name}: ${err.message}`;
@@ -96,6 +99,12 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       // Anything unexpected: no stack trace and no file-system detail goes to the model.
       message = 'Unexpected error inside the Vekol MCP server (details are in its log).';
       log(`${tool} failed: ${(err as Error)?.name ?? 'Error'}: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+    }
+    if (booked !== undefined) {
+      message +=
+        ` — IMPORTANT: it is not known whether this call was charged (the server may have done the work). ${booked} credits ` +
+        'were counted against this session to be safe. Do NOT simply run it again: that could pay twice. Check the status ' +
+        'tools or ask the user first.';
     }
     return { isError: true, content: [{ type: 'text', text: scrub(message.slice(0, 2000)) }] };
   }
@@ -130,23 +139,85 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     );
   }
 
-  /** Reserve the estimate, run the charged call, book what the API really charged. */
+  /**
+   * What to book after a paid call failed. A 4xx (and "engine warming") is answered before
+   * any charge → 0. A 5xx, a timeout or a dropped connection leaves the charge unknown — the
+   * server may have done the work — so the estimate is booked (`null`) and the model is told.
+   */
+  function chargeAfterFailure(err: unknown): 0 | null {
+    if (err instanceof GuardError || err instanceof EngineWarmingError) return 0;
+    if (err instanceof VekolError && err.status !== undefined && err.status >= 400 && err.status < 500) return 0;
+    return null;
+  }
+
+  function overLimit(what: string, cost: number | undefined, allowance: number): GuardError {
+    return new GuardError(
+      `Refused by the Vekol server before anything was charged: ${what} would really cost ` +
+        `${cost ?? 'more than the allowed'} credits, above the ${allowance} credits this call was allowed ` +
+        `(per-call limit ${guard.perCall}, set by VEKOL_MCP_MAX_CREDITS_PER_CALL; ${guard.left} of ${guard.perSession} credits ` +
+        'left in this session, set by VEKOL_MCP_MAX_CREDITS_PER_SESSION). Only the user can raise these limits, in the ' +
+        "server's environment.",
+    );
+  }
+
+  function unsure(err: unknown, estimate: number): unknown {
+    if (err instanceof Error) uncertain.set(err, estimate);
+    return err;
+  }
+  const uncertain = new WeakMap<object, number>();
+
+  /**
+   * Reserve the estimate, run the paid call with the allowance as its hard limit on the
+   * server (`maxCredits` → `X-Vekol-Max-Credits`), then book what the API really charged.
+   */
   async function spend<T extends { creditsCharged: number | null; creditsBalance: number | null }>(
     estimate: number,
     what: string,
-    call: () => Promise<T>,
-  ): Promise<T> {
-    const settle = guard.reserve(estimate, what);
+    call: (maxCredits: number) => Promise<T>,
+  ): Promise<T & { allowance: number }> {
+    const { allowance, settle } = guard.reserve(estimate, what);
     try {
-      const out = await call();
+      const out = await call(allowance);
       settle(out.creditsCharged);
-      return out;
+      return { ...out, allowance };
     } catch (err) {
-      // The API refunds failed work. A dropped connection is the one case where the charge is
-      // unknown — then the estimate stays booked against the session, to stay on the safe side.
-      settle(err instanceof VekolError && err.status !== undefined ? 0 : null);
-      throw err;
+      if (err instanceof MaxCreditsExceededError) {
+        settle(0);
+        throw overLimit(what, err.credits, allowance);
+      }
+      const booked = chargeAfterFailure(err);
+      settle(booked);
+      throw booked === null ? unsure(err, estimate) : err;
     }
+  }
+
+  /**
+   * For servers that do not know `X-Vekol-Max-Credits` yet: a job that came back costing
+   * more than it was allowed is deleted again, and the model is told what happened. (The
+   * charge is booked as reported — deleting is not known to refund.)
+   */
+  async function refuseIfOverLimit(
+    job: { id: string; credits?: number; creditsCharged: number | null; allowance: number },
+    what: string,
+    remove: (id: string) => Promise<void>,
+  ): Promise<void> {
+    const cost = job.creditsCharged ?? Number(job.credits) ?? 0;
+    if (!(cost > job.allowance)) return;
+    let removed = false;
+    try {
+      await remove(job.id);
+      removed = true;
+    } catch {
+      // older servers do not delete a job that is still running
+    }
+    throw new GuardError(
+      `${what} was charged ${cost} credits by the server — more than the ${job.allowance} credits this call was allowed ` +
+        '(the file is longer than its header says, and this server does not enforce the limit itself yet). ' +
+        (removed
+          ? 'The job was deleted. '
+          : `The job could not be cancelled and will finish (id ${String(job.id).slice(0, 64)}); its result can still be used. `) +
+        `The ${cost} credits are counted against this session. Tell the user; do not start it again.`,
+    );
   }
 
   // ------------------------------------------------------------------ text-to-speech
@@ -173,43 +244,50 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     async (a) => {
       const estimate = byChars(a.text.length, PRICES.ttsCharsPerCredit);
       const params = { text: a.text, voice: a.voice, language: a.language, quality: a.quality, speed: a.speed };
-      const settle = guard.reserve(estimate, 'this speech');
-      const out = await createOutput(config, 'speech', a.format);
-      let bytes = 0;
+      const { allowance, settle } = guard.reserve(estimate, 'this speech');
+      let out;
+      try {
+        out = await createOutput(config, session, 'speech', a.format);
+      } catch (err) {
+        settle(0);
+        throw err;
+      }
+      let sent = false;
       let sampleRate: number | null = null;
       let charged: number | null = null;
       let balance: number | null = null;
       try {
         try {
-          const res = await vekol.tts.stream({ ...params, format: a.format });
+          sent = true;
+          const res = await vekol.tts.stream({ ...params, format: a.format, maxCredits: allowance });
           ({ creditsCharged: charged, creditsBalance: balance, sampleRate } = res);
-          for await (const chunk of res.stream) {
-            bytes += chunk.byteLength;
-            if (bytes > MAX_SPEECH_BYTES) throw new GuardError('The audio grew beyond the size limit and was stopped');
-            await out.handle.write(chunk);
-          }
+          for await (const chunk of res.stream) await out.write(chunk);
         } catch (err) {
           // A server that does not have the streaming endpoint yet answers 404 before any
           // charge; a WAV can then come from the classic endpoint instead.
-          if (!(err instanceof NotFoundError) || bytes > 0) throw err;
+          if (!(err instanceof NotFoundError) || out.bytes > 0) throw err;
           if (a.format !== 'wav') throw new GuardError('This server cannot make mp3 yet — ask again with format "wav".');
-          const res = await vekol.tts.create(params);
+          const res = await vekol.tts.create({ ...params, maxCredits: allowance });
           ({ creditsCharged: charged, creditsBalance: balance } = res);
-          await out.handle.write(new Uint8Array(res.audio));
-          bytes = res.audio.byteLength;
+          await out.write(new Uint8Array(res.audio));
         }
-        if (a.format === 'wav') sampleRate = (await finishWav(out.handle, bytes)) ?? sampleRate;
-        await out.handle.close();
+        if (a.format === 'wav') sampleRate = (await finishWav(out.handle, out.bytes)) ?? sampleRate;
+        await out.close();
         settle(charged);
       } catch (err) {
-        await out.handle.close().catch(() => undefined);
-        await unlink(out.path).catch(() => undefined);
-        // A stream that broke midway is refunded by the API; before the first byte nothing was charged.
-        // Unknown (the connection dropped before any answer): the estimate stays booked.
-        if (err instanceof GuardError) settle(bytes > MAX_SPEECH_BYTES ? charged : 0);
-        else settle(err instanceof VekolError && (err.status !== undefined || bytes > 0) ? 0 : null);
-        throw err;
+        const started = out.bytes > 0;
+        await out.discard();
+        if (err instanceof MaxCreditsExceededError) {
+          settle(0);
+          throw overLimit('this speech', err.credits, allowance);
+        }
+        // Once audio has arrived the call WAS charged: our own stop (output budget) keeps the
+        // charge; anything else is unknown, so the estimate stays booked.
+        const booked = started ? (charged ?? null) : chargeAfterFailure(err);
+        settle(sent ? booked : 0);
+        throw booked === null && !(err instanceof GuardError) ? unsure(err, estimate) : err;
       }
+      const bytes = out.bytes;
       const seconds = a.format === 'mp3' ? (bytes * 8) / 64_000 : sampleRate ? Math.max(0, bytes - 44) / (2 * sampleRate) : null;
       return {
         file: out.path,
@@ -248,11 +326,11 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       },
     },
     async (a) => {
-      const file = await openForRead(config, a.path, READ_RULES.audio);
+      const file = await openForRead(config, session, a.path, READ_RULES.audio);
       try {
         const { seconds } = await probeSeconds(file.handle, file.size);
         const estimate = byMinutes(Math.min(seconds, 600), PRICES.sttPerMinute);
-        const out = await spend(estimate, 'this transcription', () => vekol.stt.transcribe(file.source, { language: a.language }));
+        const out = await spend(estimate, 'this transcription', (maxCredits) => vekol.stt.transcribe(file.source, { language: a.language, maxCredits }));
         return { text: out.text, note: UNTRUSTED, credits: credits(out.creditsCharged, out.creditsBalance) };
       } finally {
         await file.close();
@@ -267,10 +345,10 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     title: string,
     description: string,
     perCredit: number,
-    call: (t: string) => Promise<{ result: string; creditsCharged: number | null; creditsBalance: number | null }>,
+    call: (t: string, maxCredits: number) => Promise<{ result: string; creditsCharged: number | null; creditsBalance: number | null }>,
   ): void =>
     tool(name, { title, description, input: { text: text.describe('Kurdish text, up to 20,000 characters.') } }, async (a) => {
-      const out = await spend(byChars(a.text.length, perCredit), 'this check', () => call(a.text));
+      const out = await spend(byChars(a.text.length, perCredit), 'this check', (maxCredits) => call(a.text, maxCredits));
       return { result: out.result, credits: credits(out.creditsCharged, out.creditsBalance) };
     });
 
@@ -288,8 +366,8 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       },
     },
     async (a) => {
-      const out = await spend(byChars(a.text.length, PRICES.translateCharsPerCredit), 'this translation', () =>
-        vekol.translate({ text: a.text, target: a.target, source: a.source }),
+      const out = await spend(byChars(a.text.length, PRICES.translateCharsPerCredit), 'this translation', (maxCredits) =>
+        vekol.translate({ text: a.text, target: a.target, source: a.source, maxCredits }),
       );
       return { result: out.result, note: UNTRUSTED, credits: credits(out.creditsCharged, out.creditsBalance) };
     },
@@ -299,14 +377,14 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     'Vekol: check spelling',
     'Correct the spelling of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 500 characters. Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
-    (t) => vekol.spell(t),
+    (t, maxCredits) => vekol.spell(t, { maxCredits }),
   );
   textTool(
     'vekol_check_grammar',
     'Vekol: check grammar',
     'Correct the grammar of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 500 characters. Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
-    (t) => vekol.grammar(t),
+    (t, maxCredits) => vekol.grammar(t, { maxCredits }),
   );
 
   tool(
@@ -319,9 +397,9 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       input: { path: filePath.describe('Path of the image.') },
     },
     async (a) => {
-      const file = await openForRead(config, a.path, READ_RULES.image);
+      const file = await openForRead(config, session, a.path, READ_RULES.image);
       try {
-        const out = await spend(PRICES.ocrMax, 'this image', () => vekol.ocr(file.source));
+        const out = await spend(PRICES.ocrMax, 'this image', (maxCredits) => vekol.ocr(file.source, { maxCredits }));
         return { result: out.result, note: UNTRUSTED, credits: credits(out.creditsCharged, out.creditsBalance) };
       } finally {
         await file.close();
@@ -363,15 +441,16 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       },
     },
     async (a) => {
-      const file = await openForRead(config, a.path, READ_RULES.subtitleMedia);
+      const file = await openForRead(config, session, a.path, READ_RULES.subtitleMedia);
       try {
         const probe = await probeSeconds(file.handle, file.size);
         const seconds = Math.min(probe.seconds, 3600);
         const targets = [...new Set(a.translate ?? [])];
         const estimate = byMinutes(seconds, PRICES.subtitlePerMinute) + targets.length * byMinutes(seconds, PRICES.subtitleTranslatePerMinute);
-        const job = await spend(estimate, lengthNote('these subtitles', probe.exact), () =>
-          vekol.subtitles.create(file.source, { language: a.language, translate: targets, speakers: a.speakers }),
+        const job = await spend(estimate, lengthNote('these subtitles', probe.exact), (maxCredits) =>
+          vekol.subtitles.create(file.source, { language: a.language, translate: targets, speakers: a.speakers, maxCredits }),
         );
+        await refuseIfOverLimit(job, 'This subtitle job', (jobId) => vekol.subtitles.delete(jobId));
         return { job: subtitleView(job), next: 'Poll vekol_subtitles_status with this id until status is "done".', credits: credits(job.creditsCharged, job.creditsBalance) };
       } finally {
         await file.close();
@@ -415,11 +494,13 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       if (!a.saveToFile && body.length <= INLINE_CHARS) {
         return { format: a.format, language: a.language, content: body, note: UNTRUSTED, credits: credits(0, null) };
       }
-      const out = await createOutput(config, 'subtitles', a.format);
+      const out = await createOutput(config, session, 'subtitles', a.format);
       try {
-        await out.handle.writeFile(body, 'utf8');
-      } finally {
-        await out.handle.close();
+        await out.write(body);
+        await out.close();
+      } catch (err) {
+        await out.discard();
+        throw err;
       }
       return { format: a.format, language: a.language, file: out.path, characters: body.length, note: UNTRUSTED, credits: credits(0, null) };
     },
@@ -437,7 +518,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     async (a) => {
       const current = await vekol.subtitles.get(a.id);
       const estimate = byMinutes(Number(current.durationSeconds) || 3600, PRICES.subtitleTranslatePerMinute);
-      const job = await spend(estimate, 'this translation', () => vekol.subtitles.translate(a.id, a.language));
+      const job = await spend(estimate, 'this translation', (maxCredits) => vekol.subtitles.translate(a.id, a.language, { maxCredits }));
       return { job: subtitleView(job), credits: credits(job.creditsCharged, job.creditsBalance) };
     },
   );
@@ -462,6 +543,20 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     readyToDownload: job['status'] === 'done' && typeof job['fileUrl'] === 'string',
   });
 
+  /**
+   * `rightsAccepted` is an argument, and arguments are written by the model — so it cannot be
+   * the gate. The gate is a switch only the user can reach: the server's environment.
+   */
+  const needDub = (): void => {
+    if (config.allowDub) return;
+    throw new GuardError(
+      'Dubbing is switched off on this server. It clones the voices of the real people in a recording, which needs their ' +
+        'permission and the rights to the content, so the USER must turn it on themselves: set VEKOL_MCP_ALLOW_DUB=1 in the ' +
+        "environment of this MCP server (its \"env\" block in the assistant's settings) and restart it. An assistant cannot " +
+        'do this and should not try another way; tell the user.',
+    );
+  };
+
   tool(
     'vekol_dub_create',
     {
@@ -470,7 +565,8 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
         'Start dubbing a video or audio file (up to 15 minutes, 500 MB) from an allowed folder into another language: the ' +
         'speech is spoken again in the target language, music and effects are kept. EXPENSIVE — SPENDS CREDITS: 150 per ' +
         'started minute (a 10-minute video costs 1,500); refunded in full if the dub fails. Voices of the people in the file ' +
-        'are cloned, so rightsAccepted is a legal statement by the user — ask the user first. Returns at once with a job id; ' +
+        'are cloned, so rightsAccepted is a legal statement by the user — ask the user first — and dubbing works only when the ' +
+        'user has switched it on for this server (VEKOL_MCP_ALLOW_DUB=1). Returns at once with a job id; ' +
         'poll vekol_dub_status (every 15–30 seconds), then vekol_dub_download.',
       input: {
         path: filePath.describe('Path of the video or audio file.'),
@@ -488,13 +584,15 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       },
     },
     async (a) => {
-      const file = await openForRead(config, a.path, READ_RULES.dubMedia);
+      needDub();
+      const file = await openForRead(config, session, a.path, READ_RULES.dubMedia);
       try {
         const probe = await probeSeconds(file.handle, file.size);
         const estimate = byMinutes(Math.min(probe.seconds, 900), PRICES.dubPerMinute);
-        const job = await spend(estimate, lengthNote('this dub', probe.exact), () =>
-          vekol.dub.create(file.source, { target: a.target, source: a.source, voice: a.voice, rightsAccepted: a.rightsAccepted }),
+        const job = await spend(estimate, lengthNote('this dub', probe.exact), (maxCredits) =>
+          vekol.dub.create(file.source, { target: a.target, source: a.source, voice: a.voice, rightsAccepted: a.rightsAccepted, maxCredits }),
         );
+        await refuseIfOverLimit(job, 'This dub', (jobId) => vekol.dub.delete(jobId));
         return { job: dubView(job), next: 'Poll vekol_dub_status with this id until status is "done", then call vekol_dub_download.', credits: credits(job.creditsCharged, job.creditsBalance) };
       } finally {
         await file.close();
@@ -510,7 +608,10 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       input: { id },
       readOnly: true,
     },
-    async (a) => ({ job: dubView(await vekol.dub.get(a.id)), credits: credits(0, null) }),
+    async (a) => {
+      needDub();
+      return { job: dubView(await vekol.dub.get(a.id)), credits: credits(0, null) };
+    },
   );
 
   tool(
@@ -522,27 +623,26 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       idempotent: true,
     },
     async (a) => {
+      needDub();
       const job = await vekol.dub.get(a.id);
       if (job.status !== 'done' || !job.fileUrl) {
         throw new GuardError(`This dub is not ready (status: ${String(job.status).slice(0, 20)}). Check vekol_dub_status first.`);
       }
+      // The SDK fetches the link only if it points at the API's own host (no downloadHosts
+      // are configured here), so a link in a server answer can never send this machine elsewhere.
       const res = await vekol.dub.downloadStream(job);
       const kind = res.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
       const ext = ({ 'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'video/x-matroska': 'mkv' } as Record<string, string>)[kind] ?? 'bin';
-      const out = await createOutput(config, 'dub', ext);
-      let bytes = 0;
+      const out = await createOutput(config, session, 'dub', ext);
       try {
-        for await (const chunk of res.stream) {
-          bytes += chunk.byteLength;
-          if (bytes > MAX_DUB_BYTES) throw new GuardError('The file is larger than this server accepts');
-          await out.handle.write(chunk);
-        }
-        await out.handle.close();
+        for await (const chunk of res.stream) await out.write(chunk);
+        await out.close();
       } catch (err) {
-        await out.handle.close().catch(() => undefined);
-        await unlink(out.path).catch(() => undefined);
+        await res.stream.cancel().catch(() => undefined);
+        await out.discard();
         throw err;
       }
+      const bytes = out.bytes;
       return { file: out.path, bytes, credits: credits(0, null) };
     },
   );

@@ -1,4 +1,4 @@
-import { type APIClient, type Credits, type RequestOptions, seg } from '../core.js';
+import { type APIClient, type Credits, type RequestOptions, pickOptions, seg } from '../core.js';
 import { VekolError } from '../errors.js';
 import { type FileInput } from '../files.js';
 import { type MediaUploadOptions, type WaitOptions, pollJob, sendMedia } from '../jobs.js';
@@ -73,9 +73,6 @@ export interface DownloadStream {
   size: number | null;
 }
 
-function pick({ timeoutMs, signal, maxRetries }: RequestOptions = {}): RequestOptions {
-  return { timeoutMs, signal, maxRetries };
-}
 
 export class Dub {
   constructor(private readonly client: APIClient) {}
@@ -106,8 +103,9 @@ export class Dub {
         path: '/v1/dub',
         body: form,
         safeToRepeat: false,
+        paid: true,
         defaultTimeoutMs: 10 * 60_000,
-        options: pick(opts),
+        options: pickOptions(opts),
       });
       opts.onProgress?.({ loaded: source.size, total: source.size });
       return { ...data, ...credits };
@@ -121,7 +119,7 @@ export class Dub {
       method: 'GET',
       path: `/v1/dub/${seg(id)}`,
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return data;
   }
@@ -131,7 +129,7 @@ export class Dub {
       method: 'GET',
       path: '/v1/dub',
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return Array.isArray(data) ? data : [];
   }
@@ -142,7 +140,7 @@ export class Dub {
       method: 'GET',
       path: `/v1/dub/${seg(id)}/lines`,
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return data;
   }
@@ -164,7 +162,7 @@ export class Dub {
       path: `/v1/dub/${seg(id)}/lines`,
       json: { edits: edits.map((e) => ({ id: e.id, text: e.text })) },
       safeToRepeat: false, // each accepted edit uses up one of the dub's revisions
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return data;
   }
@@ -174,7 +172,7 @@ export class Dub {
       method: 'DELETE',
       path: `/v1/dub/${seg(id)}`,
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
   }
 
@@ -185,7 +183,7 @@ export class Dub {
 
   async #fileUrl(from: string | { fileUrl?: string | null }, opts: RequestOptions): Promise<string> {
     if (typeof from === 'string' && /^https?:\/\//i.test(from)) return from;
-    const job = typeof from === 'string' ? await this.get(from, pick(opts)) : from;
+    const job = typeof from === 'string' ? await this.get(from, pickOptions(opts)) : from;
     if (typeof job?.fileUrl !== 'string' || !job.fileUrl) {
       throw new VekolError('This dub has no file yet — wait until its status is "done"');
     }
@@ -206,7 +204,7 @@ export class Dub {
       accept: '*/*',
       safeToRepeat: true,
       stream: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     const length = Number(res.headers.get('content-length') ?? NaN);
     return {
@@ -227,7 +225,7 @@ export class Dub {
       accept: '*/*',
       safeToRepeat: true,
       defaultTimeoutMs: 10 * 60_000,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return {
       data: res.bytes,

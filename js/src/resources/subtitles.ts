@@ -1,4 +1,4 @@
-import { type APIClient, type Credits, type RequestOptions, seg } from '../core.js';
+import { type APIClient, type Credits, type RequestOptions, pickOptions, seg } from '../core.js';
 import { VekolError } from '../errors.js';
 import { type FileInput } from '../files.js';
 import { type MediaUploadOptions, type WaitOptions, pollJob, sendMedia } from '../jobs.js';
@@ -66,9 +66,6 @@ export interface SubtitleTrackOptions extends RequestOptions {
   speakers?: boolean;
 }
 
-function pick({ timeoutMs, signal, maxRetries }: RequestOptions = {}): RequestOptions {
-  return { timeoutMs, signal, maxRetries };
-}
 
 export class Subtitles {
   constructor(private readonly client: APIClient) {}
@@ -92,8 +89,9 @@ export class Subtitles {
         path: '/v1/subtitles',
         body: form,
         safeToRepeat: false,
+        paid: true,
         defaultTimeoutMs: 10 * 60_000,
-        options: pick(opts),
+        options: pickOptions(opts),
       });
       opts.onProgress?.({ loaded: source.size, total: source.size });
       return { ...data, ...credits };
@@ -108,7 +106,7 @@ export class Subtitles {
       method: 'GET',
       path: `/v1/subtitles/${seg(id)}`,
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return data;
   }
@@ -119,7 +117,7 @@ export class Subtitles {
       method: 'GET',
       path: '/v1/subtitles',
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
     return Array.isArray(data) ? data : [];
   }
@@ -137,7 +135,7 @@ export class Subtitles {
       path: `/v1/subtitles/${seg(id)}/tracks/${seg(language)}`,
       query: { format, speakers: opts.speakers ? 'true' : undefined },
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     };
     if (format === 'json') return (await this.client._json<SubtitleTrack>(spec)).data;
     const res = await this.client._call({ ...spec, accept: '*/*' });
@@ -154,7 +152,8 @@ export class Subtitles {
       path: `/v1/subtitles/${seg(id)}/translate`,
       json: { language },
       safeToRepeat: false,
-      options: pick(opts),
+      paid: true,
+      options: pickOptions(opts),
     });
     return { ...data, ...credits };
   }
@@ -164,7 +163,7 @@ export class Subtitles {
       method: 'DELETE',
       path: `/v1/subtitles/${seg(id)}`,
       safeToRepeat: true,
-      options: pick(opts),
+      options: pickOptions(opts),
     });
   }
 

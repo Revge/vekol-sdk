@@ -19,7 +19,7 @@ let client;
 
 const credit = (charged, balance) => ({ 'X-Vekol-Credits-Charged': String(charged), 'X-Vekol-Credits-Balance': String(balance) });
 const subJob = (extra = {}) => ({ id: 'sub1', status: 'queued', stage: 'queued', progress: 0, language: 'auto', durationSeconds: 61, credits: 16, speakers: false, error: null, tracks: [], ...extra });
-const dubJob = (extra = {}) => ({ id: 'dub1', status: 'queued', stage: 'queued', progress: 0, sourceLanguage: 'auto', targetLanguage: 'ckb', voice: 'actor', durationSeconds: 61, credits: 80, speakers: 0, lines: 0, error: null, expiresAt: null, fileUrl: null, ...extra });
+const dubJob = (extra = {}) => ({ id: 'dub1', status: 'queued', stage: 'queued', progress: 0, sourceLanguage: 'auto', targetLanguage: 'ckb', voice: 'actor', durationSeconds: 61, credits: 300, speakers: 0, lines: 0, error: null, expiresAt: null, fileUrl: null, ...extra });
 
 async function connect(env = {}) {
   const transport = new StdioClientTransport({
@@ -27,7 +27,7 @@ async function connect(env = {}) {
     args: [CLI],
     cwd: dirs.work,
     stderr: 'pipe',
-    env: { PATH: process.env.PATH ?? '', VEKOL_API_KEY: KEY, VEKOL_BASE_URL: stub.url, VEKOL_MCP_ALLOWED_DIRS: dirs.work, VEKOL_MCP_OUTPUT_DIR: dirs.out, ...env },
+    env: { PATH: process.env.PATH ?? '', VEKOL_API_KEY: KEY, VEKOL_BASE_URL: stub.url, VEKOL_MCP_ALLOWED_DIRS: dirs.work, VEKOL_MCP_OUTPUT_DIR: dirs.out, VEKOL_MCP_ALLOW_DUB: '1', ...env },
   });
   transport.stderr?.on('data', (d) => (stderr += d));
   const c = new Client({ name: 'test', version: '0' });
@@ -75,7 +75,7 @@ before(async () => {
     'POST /v1/subtitles/sub1/translate': ({ json }) => json(202, ok(subJob({ status: 'done' })), credit(6, 967)),
     'POST /v1/dub': ({ body, json }) => {
       assert.match(body.toString('latin1'), /name="rightsAccepted"\r\n\r\ntrue/);
-      json(201, ok(dubJob()), credit(80, 887));
+      json(201, ok(dubJob()), credit(300, 667));
     },
     'GET /v1/dub/dub1': ({ json }) => json(200, ok(dubJob({ status: 'done', progress: 100, fileUrl: `${stub.url}/api/dub/dub1/file?token=SIGNEDTOKEN` }))),
     'GET /v1/dub/dub0': ({ json }) => json(200, ok(dubJob({ id: 'dub0', status: 'processing', progress: 40 }))),
@@ -228,7 +228,8 @@ test('subtitles: create → status → get (inline, then saved when long) → tr
 test('dubbing: create → status → download; the file name comes from the server, not the response', async () => {
   const made = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', voice: 'actor', rightsAccepted: true });
   assert.equal(made.isError, false, made.text);
-  assert.deepEqual([made.data.job.id, made.data.credits.charged], ['dub1', 80]);
+  assert.deepEqual([made.data.job.id, made.data.credits.charged], ['dub1', 300]);
+  assert.equal(stub.requests.at(-1).headers['x-vekol-max-credits'], '500');
   const early = await call('vekol_dub_download', { id: 'dub0' });
   assert.equal(early.isError, true);
   assert.match(early.text, /not ready \(status: processing\)/);
@@ -245,12 +246,14 @@ test('dubbing: create → status → download; the file name comes from the serv
 
 test('the per-call limit refuses an expensive job before anything is uploaded', async () => {
   const before = stub.requests.length;
-  const res = await call('vekol_dub_create', { path: 'long.mp4', target: 'ckb', rightsAccepted: true }); // 14 min → 560 credits
+  const res = await call('vekol_dub_create', { path: 'long.mp4', target: 'ckb', rightsAccepted: true }); // 14 min → 2100 credits
   assert.equal(res.isError, true);
-  assert.match(res.text, /about 560 credits, above this server's limit of 500 credits per call.*VEKOL_MCP_MAX_CREDITS_PER_CALL/s);
-  writeFileSync(path.join(dirs.work, 'unknown.mkv'), Buffer.alloc(3_000_000, 1)); // length unreadable → guessed long
+  assert.match(res.text, /about 2100 credits, above this server's limit of 500 credits per call.*VEKOL_MCP_MAX_CREDITS_PER_CALL/s);
+  const mkv = Buffer.alloc(3_000_000, 1);
+  mkv.set([0x1a, 0x45, 0xdf, 0xa3]);
+  writeFileSync(path.join(dirs.work, 'unknown.mkv'), mkv); // length unreadable → guessed long
   const guess = await call('vekol_dub_create', { path: 'unknown.mkv', target: 'ckb', rightsAccepted: true });
-  assert.match(guess.text, /length could not be read.*about 600 credits/s);
+  assert.match(guess.text, /length could not be read.*about 2250 credits/s);
   assert.equal(stub.requests.length, before);
 });
 
@@ -259,7 +262,9 @@ test('the session budget counts real charges and then refuses', async () => {
   try {
     const first = await call('vekol_speech_to_text', { path: 'clip.wav' }, small); // really charged 5
     assert.equal(first.data.credits.sessionSpent, 5);
+    assert.equal(stub.requests.at(-1).headers['x-vekol-max-credits'], '8', 'min(per-call 10, session left 8)');
     assert.equal((await call('vekol_translate', { text: 'a', target: 'en' }, small)).data.credits.sessionSpent, 6);
+    assert.equal(stub.requests.at(-1).headers['x-vekol-max-credits'], '3', 'what is left of the session: 8 − 5');
     const before = stub.requests.length;
     const refused = await call('vekol_speech_to_text', { path: 'clip.wav' }, small); // 6 + 5 > 8
     assert.equal(refused.isError, true);
@@ -271,6 +276,165 @@ test('the session budget counts real charges and then refuses', async () => {
   } finally {
     await small.close();
   }
+});
+
+test('every paid call tells the server its limit; free calls do not', async () => {
+  const sent = (name) => stub.requests.filter((r) => `${r.method} ${r.path}` === name).map((r) => r.headers['x-vekol-max-credits']);
+  for (const name of ['POST /v1/tts/stream', 'POST /v1/stt', 'POST /v1/translate', 'POST /v1/spell', 'POST /v1/grammar', 'POST /v1/ocr', 'POST /v1/subtitles', 'POST /v1/subtitles/sub1/translate', 'POST /v1/dub']) {
+    const values = sent(name);
+    assert.ok(values.length > 0, name);
+    for (const v of values) assert.match(String(v), /^[1-9]\d*$/, `${name} carried ${v}`);
+    assert.ok(values.every((v) => Number(v) <= 500), name);
+  }
+  for (const name of ['GET /v1/subtitles/sub1', 'GET /v1/dub/dub1', 'GET /api/dub/dub1/file', 'GET /v1/subtitles/sub1/tracks/original']) {
+    assert.ok(sent(name).every((v) => v === undefined), name);
+  }
+});
+
+test('the server enforces the limit on the REAL price: a file that lies about its length is refused, nothing charged', async () => {
+  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '400' });
+  // Header says 61 s (≈ 300 credits, under the limit); the server measures 14 minutes.
+  stub.routes['POST /v1/dub'] = ({ req, json }) => {
+    assert.equal(req.headers['x-vekol-max-credits'], '400');
+    json(402, { success: false, message: 'This call would cost 2100 credits', errorCode: 'MAX_CREDITS_EXCEEDED', credits: 2100 });
+  };
+  stub.routes['POST /v1/stt'] = ({ json }) => json(402, { success: false, message: 'over', errorCode: 'MAX_CREDITS_EXCEEDED', credits: 50 });
+  try {
+    const dub = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }, c);
+    assert.equal(dub.isError, true);
+    assert.match(dub.text, /Refused by the Vekol server before anything was charged: this dub would really cost 2100 credits, above the 400 credits this call was allowed/);
+    assert.match(dub.text, /VEKOL_MCP_MAX_CREDITS_PER_CALL.*VEKOL_MCP_MAX_CREDITS_PER_SESSION/s);
+    const stt = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
+    assert.match(stt.text, /would really cost 50 credits/);
+    stub.routes['POST /v1/stt'] = ({ json }) => json(200, ok({ text: 'x', durationMs: 1 }), credit(5, 1));
+    assert.equal((await call('vekol_speech_to_text', { path: 'clip.wav' }, c)).data.credits.sessionSpent, 5, 'the refusals booked nothing');
+  } finally {
+    await c.close();
+  }
+});
+
+test('an older server that ignores the limit: an over-limit job is deleted again and the model is told', async () => {
+  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '400', VEKOL_MCP_MAX_CREDITS_PER_SESSION: '3200' });
+  const deleted = [];
+  stub.routes['POST /v1/dub'] = ({ json }) => json(201, ok(dubJob({ id: 'big1', credits: 2100, durationSeconds: 840 })), credit(2100, 1));
+  stub.routes['DELETE /v1/dub/big1'] = ({ json }) => (deleted.push('big1'), json(200, ok(null)));
+  stub.routes['POST /v1/subtitles'] = ({ json }) => json(202, ok(subJob({ id: 'big2', credits: 999 })), credit(999, 1));
+  stub.routes['DELETE /v1/subtitles/big2'] = ({ json }) => (deleted.push('big2'), json(400, { success: false, message: 'These subtitles are still being worked on' }));
+  try {
+    const dub = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }, c);
+    assert.equal(dub.isError, true);
+    assert.match(dub.text, /was charged 2100 credits by the server — more than the 400 credits this call was allowed.*The job was deleted\..*do not start it again/s);
+    const sub = await call('vekol_subtitles_create', { path: 'short.mp4' }, c);
+    assert.match(sub.text, /charged 999 credits.*could not be cancelled and will finish \(id big2\)/s);
+    assert.deepEqual(deleted, ['big1', 'big2']);
+    // The real charges are on the books: 101 of the session's 3200 are left, less than this dub.
+    const next = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }, c);
+    assert.match(next.text, /already used 3099 of its 3200-credit budget/);
+  } finally {
+    await c.close();
+  }
+});
+
+test('a 5xx, a timeout or a dropped connection on a paid call books the estimate and warns against a blind retry; a 4xx books nothing', async () => {
+  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_SESSION: '20' });
+  try {
+    stub.routes['POST /v1/stt'] = ({ json }) => json(500, { success: false, message: 'boom' });
+    const five = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
+    assert.equal(five.isError, true);
+    assert.match(five.text, /ServerError: boom.*not known whether this call was charged.*5 credits were counted against this session.*Do NOT simply run it again/s);
+    stub.routes['POST /v1/stt'] = ({ req }) => req.socket.destroy();
+    const dropped = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
+    assert.match(dropped.text, /APIConnectionError.*5 credits were counted/s);
+    stub.routes['POST /v1/tts/stream'] = ({ json }) => json(502, { success: false, message: 'bad gateway' });
+    assert.match((await call('vekol_text_to_speech', { text: 'x'.repeat(300) }, c)).text, /2 credits were counted/);
+    // 4xx answers come before any charge: nothing is booked and there is no warning.
+    for (const [status, body] of [[400, {}], [401, {}], [402, { errorCode: 'INSUFFICIENT_CREDITS' }], [403, {}], [413, {}], [429, {}]]) {
+      stub.routes['POST /v1/stt'] = ({ json }) => json(status, { success: false, message: `m${status}`, ...body }, { 'Retry-After': '120' });
+      const res = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
+      assert.equal(res.isError, true);
+      assert.doesNotMatch(res.text, /counted against this session/, String(status));
+    }
+    stub.routes['POST /v1/stt'] = ({ json }) => json(503, { success: false, warming: true, message: 'warming' }, { 'Retry-After': '120' });
+    assert.doesNotMatch((await call('vekol_speech_to_text', { path: 'clip.wav' }, c)).text, /counted against this session/);
+    stub.routes['POST /v1/stt'] = ({ json }) => json(200, ok({ text: 'x', durationMs: 1 }), credit(5, 1));
+    const good = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
+    assert.equal(good.data.credits.sessionSpent, 5 + 5 + 2 + 5, 'two uncertain STT calls + the uncertain speech + this one');
+    assert.equal(stub.requests.at(-1).headers['x-vekol-max-credits'], '8', 'the uncertain 12 already count: 20 − 12');
+    const full = await call('vekol_speech_to_text', { path: 'clip.wav' }, c); // 17 + 5 > 20
+    assert.match(full.text, /already used 17 of its 20-credit budget/);
+  } finally {
+    await c.close();
+  }
+});
+
+test('downloads never leave the API host, whatever link the server answers with', async () => {
+  const elsewhere = await startStub({ 'GET /loot': ({ res }) => res.end('x') });
+  try {
+    for (const fileUrl of [`${elsewhere.url.replace('127.0.0.1', 'localhost')}/loot`, 'https://files.example.com/a.mp4', 'https://169.254.169.254/latest/meta-data/', 'http://192.168.1.1/admin', 'file:///etc/passwd']) {
+      stub.routes['GET /v1/dub/dubx'] = ({ json }) => json(200, ok(dubJob({ id: 'dubx', status: 'done', fileUrl })));
+      const res = await call('vekol_dub_download', { id: 'dubx' });
+      assert.equal(res.isError, true, fileUrl);
+      assert.match(res.text, /unexpected host/);
+    }
+    assert.equal(elsewhere.requests.length, 0);
+  } finally {
+    await elsewhere.close();
+  }
+});
+
+test('the output byte budget stops a download, a long speech and a saved subtitle file', async () => {
+  const c = await connect({ VEKOL_MCP_MAX_OUTPUT_MB: '1' });
+  const before = readdirSync(dirs.out).length;
+  stub.routes['GET /api/dub/dub1/file'] = ({ res }) => {
+    res.writeHead(200, { 'content-type': 'video/mp4' });
+    const piece = Buffer.alloc(256 * 1024, 7);
+    let n = 0;
+    const more = () => (n++ < 40 && !res.destroyed ? res.write(piece, () => setImmediate(more)) : res.end());
+    more(); // 10 MB if nobody stops it
+  };
+  stub.routes['POST /v1/tts/stream'] = ({ res }) => res.writeHead(200, { 'content-type': 'audio/mpeg', ...credit(1, 9) }).end(Buffer.alloc(600 * 1024, 1));
+  try {
+    const speech = await call('vekol_text_to_speech', { text: 'a' }, c); // 600 KB of the 1 MB
+    assert.equal(speech.isError, false, speech.text);
+    const dub = await call('vekol_dub_download', { id: 'dub1' }, c);
+    assert.equal(dub.isError, true);
+    assert.match(dub.text, /may write 1 MB into its output folder per session.*VEKOL_MCP_MAX_OUTPUT_MB/s);
+    const again = await call('vekol_text_to_speech', { text: 'a' }, c); // another 600 KB does not fit
+    assert.match(again.text, /VEKOL_MCP_MAX_OUTPUT_MB/);
+    assert.equal(again.data, undefined);
+    const subs = await call('vekol_subtitles_get', { id: 'sub1', speakers: true }, c); // 50 KB still fits
+    assert.equal(subs.isError, false, subs.text);
+    assert.equal(readdirSync(dirs.out).length - before, 2, 'the two refused files were removed again');
+    // The stopped speech was already paid for: it stays on the books.
+    assert.equal((await call('vekol_translate', { text: 'a', target: 'en' }, c)).data.credits.sessionSpent, 3);
+  } finally {
+    await c.close();
+  }
+});
+
+test('dubbing is off unless the user switches it on in the environment', async () => {
+  const c = await connect({ VEKOL_MCP_ALLOW_DUB: '' });
+  const before = stub.requests.length;
+  try {
+    for (const [name, args] of [['vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }], ['vekol_dub_status', { id: 'dub1' }], ['vekol_dub_download', { id: 'dub1' }]]) {
+      const res = await call(name, args, c);
+      assert.equal(res.isError, true, name);
+      assert.match(res.text, /Dubbing is switched off.*USER must turn it on.*VEKOL_MCP_ALLOW_DUB=1/s);
+    }
+    assert.equal(stub.requests.length, before, 'rightsAccepted: true alone reaches nothing');
+    assert.equal((await call('vekol_subtitles_status', { id: 'sub1' }, c)).isError, false, 'other tools are unaffected');
+  } finally {
+    await c.close();
+  }
+});
+
+test('files in the output folder that this server did not write are not readable', async () => {
+  writeFileSync(path.join(dirs.out, 'planted.wav'), wav(1));
+  const planted = await call('vekol_speech_to_text', { path: path.join(dirs.out, 'planted.wav') });
+  assert.match(planted.text, /cannot be read/);
+  const own = readdirSync(dirs.out).find((n) => n.endsWith('.wav') && n.startsWith('vekol-speech-'));
+  const readBack = await call('vekol_speech_to_text', { path: path.join(dirs.out, own) }); // made by this session's TTS test
+  assert.equal(readBack.isError, false, readBack.text);
 });
 
 test('without a key the server refuses to start, and says why on stderr only', async () => {
@@ -286,7 +450,7 @@ test('without a key the server refuses to start, and says why on stderr only', a
 });
 
 test('the key never appears in any tool result or in the log; it only goes to the API', async () => {
-  assert.ok(everything.length > 40);
+  assert.ok(everything.length > 60);
   for (const text of everything) {
     assert.ok(!text.includes(KEY), text.slice(0, 200));
     assert.ok(!text.includes('SECRET'), text.slice(0, 200));
