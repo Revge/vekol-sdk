@@ -251,4 +251,4 @@ MIT © Revge
 
 ## Author
 
-Developed by **Darvan Shvan** at [Vekol](https://vekol.krd) (Revge).
+Developed by **Darvan Shvan** at [Vekol](https://vekol.krd), a product of [Revge](https://www.revge.com).

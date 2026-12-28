@@ -23,4 +23,4 @@ Each folder builds and tests on its own; see its README. Security reports: info@
 
 ## Author
 
-Developed by **Darvan Shvan** at [Vekol](https://vekol.krd) (Revge).
+Developed by **Darvan Shvan** at [Vekol](https://vekol.krd), a product of [Revge](https://www.revge.com).
