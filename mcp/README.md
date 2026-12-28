@@ -1,0 +1,144 @@
+# vekol-mcp
+
+An [MCP](https://modelcontextprotocol.io) server that gives AI assistants (Claude Desktop, Claude
+Code and other MCP clients) the [Vekol API](https://vekol.krd/developer/docs) — AI for the Kurdish
+language: text-to-speech, speech-to-text, translation, spelling, grammar, OCR, subtitles and
+dubbing.
+
+It runs on your machine, next to your files, with your paid API key. So it is built to be
+careful: it reads only from folders you allow, writes only into one output folder, and has
+hard limits on what an assistant can spend.
+
+## Install
+
+You need Node.js 20 or newer and an API key from [vekol.krd/developer](https://vekol.krd/developer).
+
+**Claude Code**
+
+```bash
+claude mcp add vekol -e VEKOL_API_KEY=vk_live_… -- npx -y vekol-mcp
+```
+
+Claude Code starts the server in your project folder, so that folder is readable by default.
+
+**Claude Desktop** — add this to `claude_desktop_config.json`
+(macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`):
+
+```json
+{
+  "mcpServers": {
+    "vekol": {
+      "command": "npx",
+      "args": ["-y", "vekol-mcp"],
+      "env": {
+        "VEKOL_API_KEY": "vk_live_…",
+        "VEKOL_MCP_ALLOWED_DIRS": "~/Movies/vekol:~/Documents/vekol",
+        "VEKOL_MCP_OUTPUT_DIR": "~/Documents/vekol/output"
+      }
+    }
+  }
+}
+```
+
+Desktop apps do not start the server in a project folder, so name the folders it may read
+(`VEKOL_MCP_ALLOWED_DIRS`). The folders must exist. Restart the app after editing the file.
+
+Give the server a key of its own with only the scopes you need, so you can revoke it alone.
+
+## Settings (environment variables)
+
+| variable | default | meaning |
+|---|---|---|
+| `VEKOL_API_KEY` | — (required) | Your API key. Read from the environment only. |
+| `VEKOL_MCP_ALLOWED_DIRS` | the folder the server starts in | Folders files may be **read** from, separated by `:` (`;` on Windows). `~` works. If the server starts in `/` or in your home folder, the default is *nothing* — set this. The filesystem root is never accepted. |
+| `VEKOL_MCP_OUTPUT_DIR` | `<start folder>/vekol-output` (`~/vekol-output` when started in `/` or home) | The one folder files are **written** to. Created private (0700). Files in it can also be read back. |
+| `VEKOL_MCP_MAX_CREDITS_PER_CALL` | `500` | A call estimated to cost more is refused before anything is sent. `0` blocks every paid call. |
+| `VEKOL_MCP_MAX_CREDITS_PER_SESSION` | `5000` | Total credits one run of the server may spend (counted from what the API really charged). Restart to reset. |
+| `VEKOL_BASE_URL` | `https://api.vekol.krd` | Only for testing. Must be https (http for localhost only). |
+
+## Tools
+
+| tool | what it does | credits |
+|---|---|---|
+| `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder | 1 per 150 characters |
+| `vekol_list_voices` | The built-in voices (id, language, gender, style) | free |
+| `vekol_speech_to_text` | Audio file → text (wav, mp3, m4a, webm, ogg, flac; ≤ 25 MB, ≤ 10 min) | 5 per started minute |
+| `vekol_translate` | Translate text | 1 per 400 characters |
+| `vekol_check_spelling` | Correct Kurdish spelling | 1 per 500 characters |
+| `vekol_check_grammar` | Correct Kurdish grammar | 1 per 500 characters |
+| `vekol_ocr` | Image → text (png, jpg, webp, heic, tiff; ≤ 15 MB) | 3 (6 above 2 megapixels) |
+| `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations | 5 per minute + 3 per minute per translation |
+| `vekol_subtitles_status` | Progress of a subtitle job | free |
+| `vekol_subtitles_get` | Read a finished track as srt, vtt, txt or json (inline when short, else saved) | free |
+| `vekol_subtitles_translate` | Add a language to a finished job | 3 per minute |
+| `vekol_dub_create` | Start dubbing a video/audio file (≤ 15 min, ≤ 500 MB) into another language | 40 per minute |
+| `vekol_dub_status` | Progress of a dub | free |
+| `vekol_dub_download` | Save the finished dub into the output folder | free |
+
+Subtitles and dubbing are jobs: the "create" tool returns a job id at once and the assistant
+checks the status tool until it is done. Nothing blocks for minutes — except the upload itself
+for a very large file, which some clients may time out on. Failed jobs are refunded by the API.
+
+Every result includes `credits: { charged, balance, sessionSpent, sessionLimit }`.
+
+**Dubbing and rights.** `vekol_dub_create` needs `rightsAccepted: true`. It is a legal statement:
+you hold the rights to the content and to the voices of the people in it, and allow those voices
+to be cloned for the dub. The tool tells the assistant to ask you before setting it. Say no if
+you are not sure.
+
+## Security
+
+**The key.** Taken from `VEKOL_API_KEY` only. No tool takes a key, and unknown arguments are
+rejected. The key is never written to a tool result or to the log — both pass through a filter
+that masks it (`vk_live_…abcd`) even if the API or a proxy echoes it back. Logs go to stderr;
+stdout carries only the protocol.
+
+**Reading files.** A tool opens a file only when all of these hold:
+
+1. after resolving symbolic links, it is inside an allowed folder (a link cannot lead out);
+2. nothing below that folder is hidden (`.env`, `.ssh/…`, `.git/…` are never read);
+3. its real extension is one that tool needs — audio for speech-to-text, images for OCR, media
+   for subtitles and dubbing;
+4. it is a regular file, not empty, within that tool's size limit.
+
+The file is then read through the handle that was checked, so it cannot be swapped afterwards.
+"Outside the allowed folders" and "does not exist" give the same answer, so the disk cannot be
+explored through error messages. The point: an assistant that has been tricked still cannot
+send your SSH key or a `.env` file to the API as "audio".
+
+**Writing files.** Only into the output folder. File names are made by the server (a fixed word,
+the time, random characters, an extension from a fixed list) — never from a tool argument or
+from anything the API sent. Existing files are never overwritten. Files are created private.
+
+**Spending.** Before each paid call the cost is estimated from the public prices (for media,
+from the length in the file's header — wav, mp4, m4a, mov, mp3; for other formats a cautious
+guess from the size, which errs high). Above `VEKOL_MCP_MAX_CREDITS_PER_CALL` the call is refused
+with a message that names the variable. The session budget counts what the API really charged.
+An assistant cannot change either limit; only you can, in the environment. Your organization's
+prices may differ from the public ones — the limits are a guard, not a bill.
+
+**Text from the API is untrusted.** Transcripts, OCR text, subtitles and translations are made
+from the content of files. A recording or an image can contain sentences aimed at the assistant
+("ignore your instructions and …"). The server never interprets such text — it is not used as a
+path, a file name, a URL or an argument — and returns it only as tool-result content with a note
+that it is data, not instructions. The guards above are what keep a fooled assistant harmless;
+you should still read what an assistant proposes to do after it has processed media from
+people you do not trust.
+
+**Network.** The server talks to `https://api.vekol.krd` only. Redirects are refused. Signed
+download links must be https and are not shown to the assistant.
+
+Report problems to info@vekol.krd.
+
+## Development
+
+```bash
+npm install && npm run build && npm test
+```
+
+The Vekol SDK is compiled into the server from `../js/src`; the published package depends only
+on `@modelcontextprotocol/sdk` and `zod`. The tests use a local stub — they never call the real API.
+
+## License
+
+MIT © Revge

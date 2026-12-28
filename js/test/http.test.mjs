@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import { after, before, test } from 'node:test';
+import util from 'node:util';
+
+import {
+  APIConnectionError,
+  APITimeoutError,
+  AuthenticationError,
+  BadRequestError,
+  EngineWarmingError,
+  InsufficientCreditsError,
+  NotFoundError,
+  PermissionDeniedError,
+  RateLimitError,
+  ServerError,
+  Vekol,
+  VekolError,
+  VOICES,
+} from '../dist/esm/index.js';
+import { KEY, ok, startStub } from './stub.mjs';
+
+let stub;
+const client = (extra = {}) => new Vekol({ apiKey: KEY, baseURL: stub.url, ...extra });
+before(async () => (stub = await startStub()));
+after(() => stub.close());
+const route = (name, fn) => (stub.routes[name] = fn);
+
+test('JSON envelope is unwrapped and the credit headers are read', async () => {
+  route('POST /v1/translate', ({ req, body, json }) => {
+    assert.equal(req.headers.authorization, `Bearer ${KEY}`);
+    assert.deepEqual(JSON.parse(body), { text: 'Hello', target: 'ckb' });
+    json(200, ok({ result: 'سڵاو' }), { 'X-Vekol-Credits-Charged': '1', 'X-Vekol-Credits-Balance': '4999' });
+  });
+  const out = await client().translate({ text: 'Hello', target: 'ckb' });
+  assert.deepEqual(out, { result: 'سڵاو', creditsCharged: 1, creditsBalance: 4999 });
+});
+
+test('spell and grammar send text; missing headers give null credits', async () => {
+  route('POST /v1/spell', ({ json }) => json(200, ok({ result: 'a' })));
+  route('POST /v1/grammar', ({ json }) => json(200, ok({ result: 'b' })));
+  assert.deepEqual(await client().spell('x'), { result: 'a', creditsCharged: null, creditsBalance: null });
+  assert.equal((await client().grammar('x')).result, 'b');
+  await assert.rejects(() => client().spell('  '), VekolError);
+});
+
+test('a 200 that is not the envelope is an error', async () => {
+  route('POST /v1/spell', ({ json }) => json(200, { success: false, message: 'odd' }));
+  await assert.rejects(() => client().spell('x'), /unexpected shape/);
+  route('POST /v1/spell', ({ res }) => res.end('<html>'));
+  await assert.rejects(() => client().spell('x'), /not JSON/);
+});
+
+test('every status maps to its error class', async () => {
+  const cases = [
+    [400, BadRequestError],
+    [401, AuthenticationError],
+    [402, InsufficientCreditsError],
+    [403, PermissionDeniedError],
+    [404, NotFoundError],
+    [413, BadRequestError],
+    [429, RateLimitError],
+    [500, ServerError],
+    [503, ServerError],
+  ];
+  for (const [status, Class] of cases) {
+    route('POST /v1/grammar', ({ json }) =>
+      json(status, { success: false, message: `m${status}`, errorCode: `E${status}` }, status === 429 ? { 'Retry-After': '7' } : {}),
+    );
+    const err = await client({ maxRetries: 0 }).grammar('x').catch((e) => e);
+    assert.ok(err instanceof Class, `${status} → ${Class.name}, got ${err?.name}`);
+    assert.ok(err instanceof VekolError);
+    assert.equal(err.status, status);
+    assert.equal(err.message, `m${status}`);
+    assert.equal(err.code, `E${status}`);
+    if (status === 429) assert.equal(err.retryAfter, 7);
+  }
+  route('POST /v1/grammar', ({ json }) => json(503, { success: false, warming: true, message: 'warming' }));
+  const err = await client({ warmingMaxWaitMs: 0 }).grammar('x').catch((e) => e);
+  assert.ok(err instanceof EngineWarmingError);
+});
+
+test('TTS returns the audio with its metadata', async () => {
+  route('POST /v1/tts', ({ res, body }) => {
+    assert.deepEqual(JSON.parse(body), { text: 'سڵاو', voice: '42', speed: 1.2 });
+    res.writeHead(200, { 'content-type': 'audio/wav', 'X-Duration-Ms': '812', 'X-Vekol-Credits-Charged': '1', 'X-Vekol-Credits-Balance': '10' });
+    res.end(Buffer.from('RIFFdata'));
+  });
+  const out = await client().tts.create({ text: 'سڵاو', voice: 42, speed: 1.2 });
+  assert.equal(Buffer.from(out.audio).toString(), 'RIFFdata');
+  assert.deepEqual([out.contentType, out.durationMs, out.creditsCharged, out.creditsBalance], ['audio/wav', 812, 1, 10]);
+});
+
+test('streaming TTS hands the chunks over as they come', async () => {
+  route('POST /v1/tts/stream', async ({ res, body }) => {
+    assert.equal(JSON.parse(body).format, 'pcm');
+    res.writeHead(200, { 'content-type': 'audio/pcm;rate=24000;channels=1', 'X-Vekol-Sample-Rate': '24000', 'X-Vekol-Credits-Charged': '2', 'X-Vekol-Credits-Balance': '8' });
+    for (const part of ['one', 'two', 'three']) {
+      res.write(part);
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    res.end();
+  });
+  const out = await client().tts.stream({ text: 'hello', format: 'pcm' });
+  assert.deepEqual([out.sampleRate, out.creditsCharged, out.contentType], [24000, 2, 'audio/pcm;rate=24000;channels=1']);
+  const parts = [];
+  for await (const chunk of out.stream) parts.push(Buffer.from(chunk).toString());
+  assert.equal(parts.join(''), 'onetwothree');
+  assert.ok(parts.length >= 2, 'arrived in pieces');
+});
+
+test('a stream cut midway throws APIConnectionError; an error before the first byte is a normal error and is not retried', async () => {
+  route('POST /v1/tts/stream', ({ res }) => {
+    res.writeHead(200, { 'content-type': 'audio/mpeg' });
+    res.write('part');
+    setTimeout(() => res.destroy(), 30);
+  });
+  const out = await client().tts.stream({ text: 'hello' });
+  await assert.rejects(async () => {
+    for await (const _ of out.stream) void _;
+  }, APIConnectionError);
+
+  route('POST /v1/tts/stream', ({ json }) => json(500, { success: false, message: 'boom' }));
+  const before = stub.count('POST /v1/tts/stream');
+  await assert.rejects(() => client().tts.stream({ text: 'hello' }), ServerError);
+  assert.equal(stub.count('POST /v1/tts/stream') - before, 1);
+});
+
+test('retry: 429 is retried and Retry-After is honoured', async () => {
+  const times = [];
+  route('POST /v1/translate', ({ json }) => {
+    times.push(Date.now());
+    if (times.length === 1) return json(429, { success: false, message: 'slow down' }, { 'Retry-After': '1' });
+    json(200, ok({ result: 'ok' }));
+  });
+  const started = stub.count('POST /v1/translate');
+  const out = await client().translate({ text: 'a', target: 'en' });
+  assert.equal(out.result, 'ok');
+  assert.equal(stub.count('POST /v1/translate') - started, 2);
+  assert.ok(times.at(-1) - times.at(-2) >= 950, 'waited the asked second');
+});
+
+test('retry: a 429 asking for a very long wait goes straight to the caller', async () => {
+  route('POST /v1/ocr', ({ json }) => json(429, { success: false, message: 'later' }, { 'Retry-After': '600' }));
+  const before = stub.count('POST /v1/ocr');
+  const err = await client().ocr(new Uint8Array([0x89, 0x50, 0x4e, 0x47])).catch((e) => e);
+  assert.ok(err instanceof RateLimitError);
+  assert.equal(err.retryAfter, 600);
+  assert.equal(stub.count('POST /v1/ocr') - before, 1);
+});
+
+test('retry: engine warming is waited out, within its own time limit', async () => {
+  let hits = 0;
+  route('POST /v1/tts', ({ res, json }) => {
+    if (++hits <= 3) return json(503, { success: false, warming: true, message: 'warming' }, { 'Retry-After': '0' });
+    res.writeHead(200, { 'content-type': 'audio/wav' });
+    res.end('ok');
+  });
+  // More warming answers than maxRetries: they do not count against it.
+  const out = await client({ maxRetries: 1 }).tts.create({ text: 'a' });
+  assert.equal(Buffer.from(out.audio).toString(), 'ok');
+  assert.equal(hits, 4);
+
+  hits = -100; // warming "forever", no Retry-After: the default 5 s step exceeds a 1 s budget
+  route('POST /v1/tts', ({ json }) => json(503, { success: false, warming: true, message: 'warming' }));
+  const t0 = Date.now();
+  await assert.rejects(() => client({ warmingMaxWaitMs: 1000 }).tts.create({ text: 'a' }), EngineWarmingError);
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+test('retry: a charged call is NOT sent again after a 5xx, a timeout or a dropped connection', async () => {
+  for (const status of [500, 502, 503, 504]) {
+    route('POST /v1/translate', ({ json }) => json(status, { success: false, message: 'x' }));
+    const before = stub.count('POST /v1/translate');
+    await assert.rejects(() => client().translate({ text: 'a', target: 'en' }), ServerError);
+    assert.equal(stub.count('POST /v1/translate') - before, 1, `one attempt for ${status}`);
+  }
+  // The server got the request and then the connection dropped: it may have been charged.
+  route('POST /v1/translate', ({ req }) => req.socket.destroy());
+  let before = stub.count('POST /v1/translate');
+  await assert.rejects(() => client().translate({ text: 'a', target: 'en' }), APIConnectionError);
+  assert.equal(stub.count('POST /v1/translate') - before, 1);
+  // Our own timeout: the server may still finish the work.
+  route('POST /v1/translate', ({ json }) => setTimeout(() => json(200, ok({ result: 'late' })), 400));
+  before = stub.count('POST /v1/translate');
+  const err = await client().translate({ text: 'a', target: 'en', timeoutMs: 100 }).catch((e) => e);
+  assert.ok(err instanceof APITimeoutError);
+  assert.equal(stub.count('POST /v1/translate') - before, 1);
+});
+
+test('retry: reads are retried after a 5xx, a dropped connection and a timeout', async () => {
+  route('GET /v1/dub/abc', ({ n, req, json }) => {
+    if (n === 1) return json(502, { success: false, message: 'bad gateway' });
+    if (n === 2) return req.socket.destroy();
+    if (n === 3) return void setTimeout(() => json(200, ok({ id: 'late' })), 500);
+    json(200, ok({ id: 'abc', status: 'done' }));
+  });
+  const job = await client({ maxRetries: 3 }).dub.get('abc', { timeoutMs: 250 });
+  assert.equal(job.id, 'abc');
+  assert.equal(stub.count('GET /v1/dub/abc'), 4);
+});
+
+test('retry: a request that never left the machine is retried even when it is a charged call', async () => {
+  // Find a port, close it (connection refused), then bring the server up for the retry.
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await new Promise((r) => probe.once('listening', r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  let calls = 0;
+  const flaky = async (url, init) => {
+    calls++;
+    return fetch(calls === 1 ? `http://127.0.0.1:${port}/v1/translate` : url, init);
+  };
+  route('POST /v1/translate', ({ json }) => json(200, ok({ result: 'second try' })));
+  const out = await client({ fetch: flaky }).translate({ text: 'a', target: 'en' });
+  assert.equal(out.result, 'second try');
+  assert.equal(calls, 2);
+});
+
+test('maxRetries: 0 turns retries off; a signal cancels the wait', async () => {
+  route('GET /v1/subtitles', ({ json }) => json(500, { success: false, message: 'x' }));
+  let before = stub.count('GET /v1/subtitles');
+  await assert.rejects(() => client().subtitles.list({ maxRetries: 0 }), ServerError);
+  assert.equal(stub.count('GET /v1/subtitles') - before, 1);
+
+  route('GET /v1/subtitles', ({ json }) => json(429, { success: false, message: 'x' }, { 'Retry-After': '30' }));
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  const t0 = Date.now();
+  const err = await client().subtitles.list({ signal: controller.signal }).catch((e) => e);
+  assert.equal(err.name, 'AbortError');
+  assert.ok(Date.now() - t0 < 2000);
+});
+
+test('the key is masked everywhere it could be printed', async () => {
+  const c = client();
+  const masked = 'vk_live_…wxyz';
+  assert.equal(c.maskedApiKey, masked);
+  for (const text of [String(c), `${c}`, JSON.stringify(c), JSON.stringify({ c }), util.inspect(c), util.inspect({ nested: { c } }, { depth: 5, showHidden: true }), util.format('%s %o %j', c, c, c)]) {
+    assert.ok(!text.includes(KEY), text);
+    assert.ok(!text.includes('SECRET'), text);
+  }
+  assert.ok(util.inspect(c).includes(masked));
+  assert.deepEqual(Object.values(c).filter((v) => typeof v === 'string' && v.includes('SECRET')), []);
+  // A server (or proxy) that echoes the key back in an error message.
+  route('POST /v1/spell', ({ req, json }) => json(400, { success: false, message: `bad key ${req.headers.authorization}` }));
+  const err = await c.spell('x').catch((e) => e);
+  assert.ok(!err.message.includes(KEY) && err.message.includes(masked), err.message);
+  assert.ok(!util.inspect(err).includes(KEY));
+  assert.ok(!String(err.stack).includes(KEY));
+});
+
+test('the key comes from the option or VEKOL_API_KEY, and must be sane', () => {
+  const saved = process.env.VEKOL_API_KEY;
+  delete process.env.VEKOL_API_KEY;
+  assert.throws(() => new Vekol(), AuthenticationError);
+  process.env.VEKOL_API_KEY = KEY;
+  assert.equal(new Vekol().maskedApiKey, 'vk_live_…wxyz');
+  if (saved === undefined) delete process.env.VEKOL_API_KEY;
+  else process.env.VEKOL_API_KEY = saved;
+  assert.throws(() => new Vekol({ apiKey: 'vk_live_abc\r\nX-Evil: 1' }), /not a valid key/);
+  assert.throws(() => new Vekol({ apiKey: '' }), /not a valid key/);
+});
+
+test('https is enforced for the base URL', () => {
+  for (const bad of ['http://api.vekol.krd', 'http://example.com', 'ftp://api.vekol.krd', 'http://localhost.evil.com', 'https://user:pw@api.vekol.krd', 'not a url', 'http://127.0.0.1.evil.com']) {
+    assert.throws(() => new Vekol({ apiKey: KEY, baseURL: bad }), VekolError, bad);
+  }
+  for (const good of ['https://api.vekol.krd', 'https://api.vekol.krd/', 'http://localhost:8080', 'http://127.0.0.1:1']) {
+    assert.doesNotThrow(() => new Vekol({ apiKey: KEY, baseURL: good }), good);
+  }
+  assert.equal(new Vekol({ apiKey: KEY }).baseURL, 'https://api.vekol.krd');
+});
+
+test('redirects are refused and the key never reaches the other host', async () => {
+  const other = await startStub({ 'POST /v1/spell': ({ json }) => json(200, ok({ result: 'stolen' })), 'GET /v1/dub': ({ json }) => json(200, ok([])) });
+  try {
+    for (const status of [301, 302, 307, 308]) {
+      route('POST /v1/spell', ({ res }) => res.writeHead(status, { location: `${other.url}/v1/spell` }).end());
+      const err = await client().spell('x').catch((e) => e);
+      assert.ok(err instanceof APIConnectionError, `${status}`);
+      assert.match(err.message, /redirect/);
+    }
+    route('GET /v1/dub', ({ res }) => res.writeHead(302, { location: `${other.url}/v1/dub` }).end());
+    const before = stub.count('GET /v1/dub');
+    await assert.rejects(() => client().dub.list(), /redirect/);
+    assert.equal(stub.count('GET /v1/dub') - before, 1, 'a refused redirect is not retried');
+    assert.equal(other.requests.length, 0);
+  } finally {
+    await other.close();
+  }
+});
+
+test('a browser may not hold the key unless asked to', () => {
+  globalThis.window = { document: {} };
+  try {
+    assert.throws(() => new Vekol({ apiKey: KEY }), /browser/);
+    const allowed = new Vekol({ apiKey: KEY, dangerouslyAllowBrowser: true, baseURL: stub.url });
+    assert.equal(allowed.maskedApiKey, 'vk_live_…wxyz');
+    const saved = process.env.VEKOL_API_KEY;
+    delete process.env.VEKOL_API_KEY;
+    const keyless = new Vekol({ baseURL: stub.url }); // token-only use is fine
+    if (saved !== undefined) process.env.VEKOL_API_KEY = saved;
+    return assert.rejects(() => keyless.spell('x'), AuthenticationError).then(() => assert.equal(stub.count('POST /v1/spell') >= 0, true));
+  } finally {
+    queueMicrotask(() => delete globalThis.window);
+  }
+});
+
+test('file uploads: bytes, Blob, File and a path; field names and language', async () => {
+  const seen = [];
+  route('POST /v1/stt', ({ req, body, json }) => {
+    seen.push(body.toString('latin1'));
+    assert.match(req.headers['content-type'], /^multipart\/form-data; boundary=/);
+    json(200, ok({ text: 'سڵاو', durationMs: 120 }), { 'X-Vekol-Credits-Charged': '5', 'X-Vekol-Credits-Balance': '95' });
+  });
+  const wav = Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVEfmt '), Buffer.alloc(32)]);
+  const c = client();
+  const out = await c.stt.transcribe(new Uint8Array(wav), { language: 'ar' });
+  assert.deepEqual(out, { text: 'سڵاو', durationMs: 120, creditsCharged: 5, creditsBalance: 95 });
+  assert.match(seen[0], /name="audio"; filename="audio"\r\nContent-Type: audio\/wav/);
+  assert.match(seen[0], /name="language"\r\n\r\nar/);
+  await c.stt.transcribe(new Blob([wav], { type: 'audio/x-wav' }), { filename: 'a.wav' });
+  assert.match(seen[1], /filename="a.wav"\r\nContent-Type: audio\/x-wav/);
+  await c.stt.transcribe(new File([wav], 'rec.mp3'));
+  assert.match(seen[2], /filename="rec.mp3"\r\nContent-Type: audio\/mpeg/);
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(`${tmpdir()}/vekol-js-`);
+  writeFileSync(`${dir}/clip.flac`, wav);
+  await c.stt.transcribe(`${dir}/clip.flac`);
+  assert.match(seen[3], /filename="clip.flac"\r\nContent-Type: audio\/flac/);
+  await assert.rejects(() => c.stt.transcribe(`${dir}/missing.wav`), /ENOENT/);
+
+  route('POST /v1/stt/realtime', ({ n, json }) => (n === 1 ? json(500, { success: false, message: 'x' }) : json(200, ok({ text: 'draft', durationMs: 9 }))));
+  assert.equal((await c.stt.realtime(wav)).text, 'draft'); // free → safe to send again
+
+  route('POST /v1/ocr', ({ body, json }) => {
+    assert.match(body.toString('latin1'), /name="image"; filename="image"\r\nContent-Type: image\/png/);
+    json(200, ok({ result: 'text' }));
+  });
+  assert.equal((await c.ocr(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]))).result, 'text');
+});
+
+test('voices: design a voice; the built-in list', async () => {
+  route('POST /v1/voices', ({ body, json }) => {
+    assert.deepEqual(JSON.parse(body), { name: 'Narrator', gender: 'female', pitch: 'low' });
+    json(201, ok({ id: 42, name: 'Narrator', type: 'design' }, 'Voice created'), { 'X-Vekol-Credits-Charged': '20', 'X-Vekol-Credits-Balance': '80' });
+  });
+  const voice = await client().voices.create({ name: 'Narrator', gender: 'female', pitch: 'low' });
+  assert.deepEqual(voice, { id: 42, name: 'Narrator', type: 'design', creditsCharged: 20, creditsBalance: 80 });
+  assert.equal(VOICES.length, 53);
+  assert.equal(client().voices.list({ language: 'ckb' }).length, 13);
+  assert.equal(new Set(VOICES.map((v) => v.id)).size, 53);
+});
+
+test('the CommonJS build loads and works', async () => {
+  const require = createRequire(import.meta.url);
+  const cjs = require('../dist/cjs/index.js');
+  assert.equal(typeof cjs.Vekol, 'function');
+  assert.equal(cjs.default, cjs.Vekol);
+  route('POST /v1/spell', ({ json }) => json(200, ok({ result: 'cjs' })));
+  assert.equal((await new cjs.Vekol({ apiKey: KEY, baseURL: stub.url }).spell('x')).result, 'cjs');
+  const err = await new cjs.Vekol({ apiKey: KEY, baseURL: stub.url }).dub.get('nope').catch((e) => e);
+  assert.ok(err instanceof cjs.NotFoundError);
+});
