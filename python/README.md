@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://vekol.krd">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo-white.png">
+      <img src="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo.png" alt="Vekol" width="260">
+    </picture>
+  </a>
+</p>
+
 # Vekol Python SDK
 
 The official Python library for the [Vekol API](https://vekol.krd/developer/docs) — AI for the
@@ -321,3 +330,7 @@ edit only `_async`. The tests run against a local stub server and never touch th
 ## Licence
 
 MIT © Revge
+
+## Author
+
+Developed by **Darvan Shvan** at [Vekol](https://vekol.krd) (Revge).

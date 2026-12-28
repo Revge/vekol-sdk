@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://vekol.krd">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo-white.png">
+      <img src="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo.png" alt="Vekol" width="260">
+    </picture>
+  </a>
+</p>
+
 # vekol-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that gives AI assistants (Claude Desktop, Claude
@@ -172,3 +181,7 @@ exact-pinned development dependencies. The tests use a local stub — they never
 ## License
 
 MIT © Revge
+
+## Author
+
+Developed by **Darvan Shvan** at [Vekol](https://vekol.krd) (Revge).

@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://vekol.krd">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo-white.png">
+      <img src="https://raw.githubusercontent.com/Revge/vekol-sdk/main/assets/vekol-logo.png" alt="Vekol" width="260">
+    </picture>
+  </a>
+</p>
+
 # vekol
 
 The official JavaScript / TypeScript SDK for the [Vekol API](https://vekol.krd/developer/docs) —
@@ -239,3 +248,7 @@ More in [SECURITY.md](SECURITY.md). Report problems to info@vekol.krd.
 ## License
 
 MIT © Revge
+
+## Author
+
+Developed by **Darvan Shvan** at [Vekol](https://vekol.krd) (Revge).

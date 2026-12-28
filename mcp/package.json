@@ -14,7 +14,8 @@
     "subtitles",
     "dubbing"
   ],
-  "author": "Revge <info@vekol.krd>",
+  "author": "Darvan Shvan (https://vekol.krd)",
+  "contributors": ["Revge <info@vekol.krd>"],
   "license": "MIT",
   "homepage": "https://vekol.krd/developer/docs",
   "type": "module",
