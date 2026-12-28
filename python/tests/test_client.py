@@ -901,3 +901,159 @@ def test_no_dangerous_calls_in_the_package():
         text = path.read_text(encoding="utf-8")
         for banned in ("eval(", "exec(", "pickle.load", "subprocess", "os.system", "verify=False", "shell=True"):
             assert banned not in text, (path.name, banned)
+
+
+# ------------------------------------------------------------------- spending limit
+
+AUDIO = (200, {"Content-Type": "audio/wav"}, b"RIFF")
+
+
+def _paid_calls(c, limit=None):
+    kw = {} if limit is None else {"max_credits": limit}
+    return [
+        ("/v1/tts", lambda: c.tts.create("سڵاو", **kw)),
+        ("/v1/tts/stream", lambda: list(c.tts.stream("سڵاو", **kw))),
+        ("/v1/stt", lambda: c.stt.transcribe(b"RIFF", **kw)),
+        ("/v1/translate", lambda: c.translate("x", target="ckb", **kw)),
+        ("/v1/spell", lambda: c.spell("x", **kw)),
+        ("/v1/grammar", lambda: c.grammar("x", **kw)),
+        ("/v1/ocr", lambda: c.ocr(b"PNG", **kw)),
+        ("/v1/voices", lambda: c.voices.create("n", **kw)),
+        ("/v1/subtitles", lambda: c.subtitles.create(b"d", filename="a.mp4", **kw)),
+        ("/v1/subtitles", lambda: c.subtitles.create(upload_id="abc123", **kw)),
+        ("/v1/subtitles/j1/translate", lambda: c.subtitles.translate("j1", "en", **kw)),
+        ("/v1/dub", lambda: c.dub.create(b"d", filename="a.mp4", target="ckb", rights_accepted=True, **kw)),
+        ("/v1/dub", lambda: c.dub.create(upload_id="abc123", target="ckb", rights_accepted=True, **kw)),
+    ]
+
+
+def _paid_routes(stub):
+    stub.on("POST", "/v1/tts", AUDIO)
+    stub.on("POST", "/v1/tts/stream", (200, {"Content-Type": "audio/mpeg"}, [b"a"]))
+    stub.on("POST", "/v1/stt", ok({"text": "t", "durationMs": 1}))
+    for path in ("/v1/translate", "/v1/spell", "/v1/grammar", "/v1/ocr"):
+        stub.on("POST", path, ok({"result": "r"}))
+    stub.on("POST", "/v1/voices", ok({"id": 1, "name": "n", "type": "design"}, status=201))
+    stub.on("POST", "/v1/subtitles", ok(_job(), status=202))
+    stub.on("POST", "/v1/subtitles/j1/translate", ok(_job(), status=202))
+    stub.on("POST", "/v1/dub", ok({"id": "d", "status": "queued"}, status=201))
+
+
+def test_max_credits_header_is_not_sent_by_default(stub, client):
+    _paid_routes(stub)
+    for _, call in _paid_calls(client):
+        call()
+    assert len(stub.requests) == 13
+    assert all("x-vekol-max-credits" not in r.headers for r in stub.requests)
+
+
+def test_max_credits_per_call_on_every_paid_method(stub, client):
+    _paid_routes(stub)
+    for path, call in _paid_calls(client, 25):
+        stub.requests.clear()
+        call()
+        assert [r.headers.get("x-vekol-max-credits") for r in stub.hits("POST", path)] == ["25"], path
+
+
+def test_max_credits_client_default_and_override(stub):
+    _paid_routes(stub)
+    c = make_client(stub, max_credits=40)
+    for path, call in _paid_calls(c):
+        stub.requests.clear()
+        call()
+        assert stub.hits("POST", path)[0].headers["x-vekol-max-credits"] == "40", path
+    stub.requests.clear()
+    c.spell("x", max_credits=7)  # the call's own limit wins
+    c.with_options(max_credits=90).spell("x")
+    c.with_options(max_credits=None).spell("x")
+    c.with_options(timeout=5).spell("x")  # other options keep the default
+    assert [r.headers.get("x-vekol-max-credits") for r in stub.requests] == ["7", "90", None, "40"]
+    c.close()
+
+
+def test_max_credits_is_only_sent_on_paid_calls(stub, tmp_path):
+    c = make_client(stub, max_credits=40)
+    c._single_upload_limit = 1
+    _chunk_routes(stub, "/v1/dub", 6)
+    stub.on("POST", "/v1/dub", ok({"id": "dub_1", "status": "queued"}, status=201))
+    stub.on("GET", "/v1/dub/dub_1", _done(f"{stub.url}/api/dub/dub_1/file?token=T"))
+    stub.on("GET", "/api/dub/dub_1/file", (200, {}, b"movie"))
+    stub.on("GET", "/v1/dub/dub_1/lines", ok({"editable": True, "revisionsLeft": 9, "lines": []}))
+    stub.on("PUT", "/v1/dub/dub_1/lines", ok({"id": "dub_1", "status": "processing"}))
+    stub.on("POST", "/v1/stt/realtime", ok({"text": "draft"}))
+    stub.on("POST", "/v1/stt/stream/token", ok({"token": "tok_abcdefgh"}))
+    stub.on("GET", "/v1/subtitles", ok([]))
+    stub.on("DELETE", "/v1/dub/dub_1", ok(None))
+    c.dub.create(b"123456", filename="a.mp3", target="ckb", rights_accepted=True)
+    c.dub.download("dub_1", tmp_path / "o.mp4")
+    c.dub.lines("dub_1")
+    c.dub.update_lines("dub_1", [(1, "x")])
+    c.stt.realtime(b"RIFF")
+    c.stt.create_stream_token()
+    c.subtitles.list()
+    c.dub.delete("dub_1")
+    sent = [(r.method, r.path) for r in stub.requests if "x-vekol-max-credits" in r.headers]
+    assert sent == [("POST", "/v1/dub")]
+    c.close()
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "10", True, 10**13])
+def test_max_credits_must_be_a_positive_integer(stub, client, bad):
+    with pytest.raises(ValueError, match="max_credits"):
+        vekol.Vekol(KEY, max_credits=bad)
+    with pytest.raises(ValueError, match="max_credits"):
+        client.with_options(max_credits=bad)
+    for _, call in _paid_calls(client, bad):
+        with pytest.raises(ValueError, match="max_credits"):
+            call()
+    client._single_upload_limit = 1  # even a chunked upload does not start with a bad limit
+    with pytest.raises(ValueError, match="max_credits"):
+        client.subtitles.create(b"123456", filename="a.mp4", max_credits=bad)
+    assert stub.requests == []
+
+
+def test_max_credits_exceeded_error(stub):
+    c = make_client(stub, max_retries=3)
+    refusal = fail(402, "This call would cost 120 credits, over your limit of 50", "MAX_CREDITS_EXCEEDED", credits=120)
+    stub.on("POST", "/v1/tts", [refusal, AUDIO])
+    with pytest.raises(vekol.MaxCreditsExceededError) as info:
+        c.tts.create("سڵاو", max_credits=50)
+    err = info.value
+    assert (err.credits, err.status, err.error_code) == (120, 402, "MAX_CREDITS_EXCEEDED")
+    assert isinstance(err, vekol.APIStatusError) and not isinstance(err, vekol.InsufficientCreditsError)
+    assert len(stub.requests) == 1  # never retried
+
+    stub.on("POST", "/v1/tts/stream", refusal)
+    with pytest.raises(vekol.MaxCreditsExceededError):
+        with c.tts.stream("سڵاو", max_credits=50):
+            pass
+
+    stub.on("POST", "/v1/spell", fail(402, "Not enough credits", "INSUFFICIENT_CREDITS", credits=9))
+    with pytest.raises(vekol.InsufficientCreditsError) as plain:
+        c.spell("x", max_credits=50)
+    assert not isinstance(plain.value, vekol.MaxCreditsExceededError)
+
+    for odd in ("many", None, True, -4, 1e30):
+        stub.on("POST", "/v1/grammar", fail(402, "over", "MAX_CREDITS_EXCEEDED", credits=odd))
+        with pytest.raises(vekol.MaxCreditsExceededError) as info:
+            c.grammar("x")
+        assert info.value.credits is None
+    c.close()
+
+
+def test_max_credits_async(stub):
+    _paid_routes(stub)
+    stub.on("POST", "/v1/grammar", fail(402, "over", "MAX_CREDITS_EXCEEDED", credits=12))
+
+    async def run():
+        async with make_async_client(stub, max_credits=30) as c:
+            await c.spell("x")
+            await c.translate("x", target="ckb", max_credits=3)
+            async with c.tts.stream("سڵاو", max_credits=8) as s:
+                [chunk async for chunk in s]
+            with pytest.raises(vekol.MaxCreditsExceededError) as info:
+                await c.grammar("x")
+            assert info.value.credits == 12
+
+    asyncio.run(run())
+    assert [r.headers.get("x-vekol-max-credits") for r in stub.requests] == ["30", "3", "8", "30"]

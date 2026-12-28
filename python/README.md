@@ -194,6 +194,29 @@ client.dub.list()
 client.dub.delete(job.id)
 ```
 
+## Spending limit
+
+Put a ceiling on what one call may cost. If the call would cost more, the server charges nothing
+and the SDK raises `MaxCreditsExceededError` (its `.credits` is what the call would have cost).
+
+```python
+client = Vekol(max_credits=50)                         # default for every paid call
+client.tts.create(long_text, max_credits=200)          # this call only
+client.dub.create("clip.mp4", target="ckb", rights_accepted=True, max_credits=600)
+
+try:
+    client.translate(text, target="ckb", max_credits=5)
+except vekol.MaxCreditsExceededError as err:
+    print("would cost", err.credits)
+```
+
+`max_credits` is a positive integer and is accepted by `tts.create`, `tts.stream`,
+`stt.transcribe`, `translate`, `spell`, `grammar`, `ocr`, `voices.create`, `subtitles.create`,
+`subtitles.translate` and `dub.create`. A limit on the call wins over the client's default;
+`client.with_options(max_credits=None)` removes the default. The limit is sent as the
+`X-Vekol-Max-Credits` header. `MaxCreditsExceededError` is not an `InsufficientCreditsError`
+(your wallet may be full — the limit is yours), and it is never retried.
+
 ## Errors
 
 ```python
@@ -218,6 +241,7 @@ except vekol.APIConnectionError:
 | `BadRequestError` | 400, 409, 413, 422 |
 | `AuthenticationError` | 401 — missing or invalid key |
 | `InsufficientCreditsError` | 402 |
+| `MaxCreditsExceededError` | 402 with `MAX_CREDITS_EXCEEDED` — over your `max_credits` (`.credits`) |
 | `PermissionDeniedError` | 403 — key scope or IP allow-list |
 | `NotFoundError` | 404 |
 | `RateLimitError` | 429 (`.retry_after`) |

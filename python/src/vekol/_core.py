@@ -156,6 +156,22 @@ def check_download_url(url: Any, base_host: str, base_is_local: bool, extra_host
     return url
 
 
+class _Free:
+    """Marks a call that costs nothing (no spending-limit header is sent)."""
+
+
+FREE: Any = _Free()
+
+
+def max_credits(value: Any) -> Optional[int]:
+    """Validate a spending limit: ``None`` (no limit) or a positive integer."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 10**12:
+        raise ValueError("max_credits must be a positive integer (or None for no limit)")
+    return int(value)
+
+
 def path_id(value: Any, what: str = "id") -> str:
     """A caller-supplied id, made safe for use as ONE path segment."""
     text = str(value).strip() if value is not None else ""
@@ -249,6 +265,12 @@ def error_from_response(
     if status == 401:
         return E.AuthenticationError(message, **common)
     if status == 402:
+        if code == "MAX_CREDITS_EXCEEDED":
+            cost = obj.get("credits")
+            would_cost: Optional[int] = None
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < 1e15:
+                would_cost = int(cost)
+            return E.MaxCreditsExceededError(message, credits=would_cost, **common)
         return E.InsufficientCreditsError(message, **common)
     if status == 403:
         return E.PermissionDeniedError(message, **common)

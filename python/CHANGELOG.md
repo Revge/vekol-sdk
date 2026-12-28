@@ -11,4 +11,6 @@ First release.
 - `translate`, `spell`, `grammar`, `ocr`.
 - Subtitle and dubbing jobs with automatic chunked upload for large files, `wait()` and, for
   dubs, `download()`.
+- Spending limit: `max_credits` on the client and on every paid call (`X-Vekol-Max-Credits`);
+  a call that would cost more raises `MaxCreditsExceededError` and is not charged.
 - Typed results and errors; automatic retries that never repeat a call that may have been charged.

@@ -44,6 +44,9 @@ class Vekol:
         max_retry_after: Longest server-requested wait the client honours on a 429 before
             giving up and raising ``RateLimitError`` (default 60).
         download_hosts: Extra hosts result files may be downloaded from, besides the API host.
+        max_credits: Default spending limit per paid call (a positive integer). A call that
+            would cost more is refused with ``MaxCreditsExceededError`` and nothing is charged.
+            Every paid method also takes ``max_credits=`` to set it for that call.
     """
 
     def __init__(
@@ -59,6 +62,7 @@ class Vekol:
         warming_interval: float = 5.0,
         max_retry_after: float = 60.0,
         download_hosts: Sequence[str] = (),
+        max_credits: Optional[int] = None,
     ) -> None:
         self._api_key = core.validate_api_key(api_key if api_key is not None else os.environ.get("VEKOL_API_KEY"))
         self._base_url, self._host, self._local = core.validate_base_url(base_url or core.DEFAULT_BASE_URL)
@@ -77,6 +81,7 @@ class Vekol:
             warming_interval=max(0.0, float(warming_interval)),
             max_retry_after=max(0.0, float(max_retry_after)),
             download_hosts=tuple(str(h) for h in download_hosts),
+            max_credits=core.max_credits(max_credits),
         )
         self._backoff_base = 0.5
         self._single_upload_limit = core.SINGLE_UPLOAD_LIMIT
@@ -132,25 +137,29 @@ class Vekol:
 
     # ------------------------------------------------------------- language
 
-    def translate(self, text: str, *, target: str, source: Optional[str] = None) -> T.TextResult:
+    def translate(
+        self, text: str, *, target: str, source: Optional[str] = None, max_credits: Optional[int] = None
+    ) -> T.TextResult:
         """Translate ``text`` into ``target`` (a code such as ``ckb``, ``en``, ``ar``)."""
         body: Dict[str, Any] = {"text": text, "target": target}
         if source is not None:
             body["source"] = source
-        return self._text_result("/v1/translate", json_body=body)
+        return self._text_result("/v1/translate", json_body=body, spend=max_credits)
 
-    def spell(self, text: str) -> T.TextResult:
+    def spell(self, text: str, *, max_credits: Optional[int] = None) -> T.TextResult:
         """Correct the spelling of Kurdish text."""
-        return self._text_result("/v1/spell", json_body={"text": text})
+        return self._text_result("/v1/spell", json_body={"text": text}, spend=max_credits)
 
-    def grammar(self, text: str) -> T.TextResult:
+    def grammar(self, text: str, *, max_credits: Optional[int] = None) -> T.TextResult:
         """Correct the grammar of Kurdish text."""
-        return self._text_result("/v1/grammar", json_body={"text": text})
+        return self._text_result("/v1/grammar", json_body={"text": text}, spend=max_credits)
 
-    def ocr(self, image: FileInput, *, filename: Optional[str] = None) -> T.TextResult:
+    def ocr(
+        self, image: FileInput, *, filename: Optional[str] = None, max_credits: Optional[int] = None
+    ) -> T.TextResult:
         """Read the Kurdish text in an image (png, jpg, webp)."""
         upload = Upload(image, filename, default_name="image.png")
-        return self._text_result("/v1/ocr", upload=upload, upload_field="image")
+        return self._text_result("/v1/ocr", upload=upload, upload_field="image", spend=max_credits)
 
     def _text_result(self, path: str, **kwargs: Any) -> T.TextResult:
         raw = self._request("POST", path, **kwargs)
@@ -206,6 +215,7 @@ class Vekol:
         accept: Optional[str] = None,
         absolute_url: Optional[str] = None,
         auth: bool = True,
+        spend: Any = core.FREE,
     ) -> Any:
         """Send one API call with the retry rule (see README "Retries").
 
@@ -220,6 +230,12 @@ class Vekol:
             idempotent = method in ("GET", "HEAD", "DELETE")
         is_upload = upload is not None or content is not None
         o = self._options
+        # A paid call passes spend=<its max_credits or None>; None falls back to the client's default.
+        limit: Optional[int] = None
+        if spend is not core.FREE:
+            limit = core.max_credits(spend)
+            if limit is None:
+                limit = o["max_credits"]
         attempt = 0
         warming_since: Optional[float] = None
 
@@ -230,6 +246,8 @@ class Vekol:
             error: E.VekolError
             try:
                 headers = self._headers(auth, accept)
+                if limit is not None:
+                    headers["X-Vekol-Max-Credits"] = str(limit)
                 kwargs: Dict[str, Any] = {}
                 if upload is not None:
                     reader = upload.open()
@@ -378,9 +396,10 @@ class Vekol:
 class TTSStream:
     """Audio arriving in pieces. Use as a context manager and iterate, or call ``stream_to_file``."""
 
-    def __init__(self, client: Vekol, body: Dict[str, Any]) -> None:
+    def __init__(self, client: Vekol, body: Dict[str, Any], max_credits: Optional[int] = None) -> None:
         self._client = client
         self._body = body
+        self._max_credits = core.max_credits(max_credits)
         self._resp: Optional[httpx.Response] = None
         self._iter: Optional[Any] = None
         self._done = False
@@ -395,7 +414,9 @@ class TTSStream:
     def open(self) -> "TTSStream":
         """Send the request (done for you by ``with`` / iteration / ``stream_to_file``)."""
         if self._resp is None and not self._done:
-            resp = self._client._request("POST", "/v1/tts/stream", json_body=self._body, stream=True, accept="*/*")
+            resp = self._client._request(
+                "POST", "/v1/tts/stream", json_body=self._body, stream=True, accept="*/*", spend=self._max_credits
+            )
             self._resp = resp
             self.content_type = resp.headers.get("content-type")
             self.sample_rate = core.int_header(resp.headers, "x-vekol-sample-rate")
@@ -495,6 +516,7 @@ class TTS:
         language: Optional[str] = None,
         quality: Optional[str] = None,
         speed: Optional[float] = None,
+        max_credits: Optional[int] = None,
     ) -> T.TTSResult:
         """Synthesize ``text`` and return the whole clip (WAV).
 
@@ -508,6 +530,7 @@ class TTS:
             json_body=_tts_body(text, voice, language, quality, speed),
             cap=core.MAX_AUDIO_BYTES,
             accept="*/*",
+            spend=max_credits,
         )
         charged, balance = core.credits(raw.headers)
         return T.TTSResult(
@@ -527,13 +550,14 @@ class TTS:
         quality: Optional[str] = None,
         speed: Optional[float] = None,
         format: Optional[str] = None,
+        max_credits: Optional[int] = None,
     ) -> TTSStream:
         """Synthesize ``text`` and receive the audio sentence by sentence.
 
         ``format`` is ``mp3`` (default) | ``pcm`` | ``wav``. Nothing is sent until the
         returned stream is entered, iterated or written to a file.
         """
-        return TTSStream(self._client, _tts_body(text, voice, language, quality, speed, format))
+        return TTSStream(self._client, _tts_body(text, voice, language, quality, speed, format), max_credits)
 
 
 class Voices:
@@ -548,6 +572,7 @@ class Voices:
         age: Optional[str] = None,
         pitch: Optional[str] = None,
         accent: Optional[str] = None,
+        max_credits: Optional[int] = None,
     ) -> T.Voice:
         """Design a voice from attributes (charged). Use ``str(voice.id)`` as ``voice`` in TTS."""
         if not isinstance(name, str) or not name.strip():
@@ -556,7 +581,7 @@ class Voices:
         for key, value in (("gender", gender), ("age", age), ("pitch", pitch), ("accent", accent)):
             if value is not None:
                 body[key] = value
-        data, raw = self._client._json("POST", "/v1/voices", json_body=body)
+        data, raw = self._client._json("POST", "/v1/voices", json_body=body, spend=max_credits)
         d = core.expect_object(data, "POST", raw.url)
         charged, balance = core.credits(raw.headers)
         return T.Voice(
@@ -576,10 +601,12 @@ class STT:
     def __init__(self, client: Vekol) -> None:
         self._client = client
 
-    def _transcribe(self, path: str, upload: Upload, language: Optional[str], idempotent: bool) -> T.Transcription:
+    def _transcribe(
+        self, path: str, upload: Upload, language: Optional[str], idempotent: bool, spend: Any
+    ) -> T.Transcription:
         form = {"language": language} if language is not None else None
         data, raw = self._client._json(
-            "POST", path, upload=upload, upload_field="audio", form=form, idempotent=idempotent
+            "POST", path, upload=upload, upload_field="audio", form=form, idempotent=idempotent, spend=spend
         )
         d = core.expect_object(data, "POST", raw.url)
         charged, balance = core.credits(raw.headers)
@@ -592,17 +619,26 @@ class STT:
         )
 
     def transcribe(
-        self, file: FileInput, *, language: Optional[str] = None, filename: Optional[str] = None
+        self,
+        file: FileInput,
+        *,
+        language: Optional[str] = None,
+        filename: Optional[str] = None,
+        max_credits: Optional[int] = None,
     ) -> T.Transcription:
         """Transcribe an audio file (up to 10 minutes). ``language``: ``ckb`` (default) | ``ar`` | ``en``."""
-        return self._transcribe("/v1/stt", Upload(file, filename, default_name="audio.wav"), language, False)
+        return self._transcribe(
+            "/v1/stt", Upload(file, filename, default_name="audio.wav"), language, False, max_credits
+        )
 
     def realtime(self, file: FileInput, *, filename: Optional[str] = None) -> T.Transcription:
         """Fast draft transcription of a short clip (``POST /v1/stt/realtime``, free, ≤ 8 MB).
 
         For a live microphone prefer ``stream()``.
         """
-        return self._transcribe("/v1/stt/realtime", Upload(file, filename, default_name="audio.wav"), None, True)
+        return self._transcribe(
+            "/v1/stt/realtime", Upload(file, filename, default_name="audio.wav"), None, True, core.FREE
+        )
 
     def create_stream_token(self) -> T.StreamToken:
         """A one-time token (60 s) so a BROWSER can open a live session without the API key."""
@@ -664,6 +700,7 @@ class Subtitles:
         filename: Optional[str] = None,
         chunked: Optional[bool] = None,
         on_progress: Optional[ProgressCallback] = None,
+        max_credits: Optional[int] = None,
     ) -> T.SubtitleJob:
         """Start a subtitle project (a job — see ``wait``).
 
@@ -672,6 +709,7 @@ class Subtitles:
         ``language`` is the spoken language (default: detect), ``translate`` the languages
         to translate into, ``speakers=True`` tells the speakers apart.
         """
+        core.max_credits(max_credits)  # fail before any upload starts
         targets = core.language_list(translate)
         if (file is None) == (upload_id is None):
             raise ValueError("Pass exactly one of file or upload_id")
@@ -688,7 +726,7 @@ class Subtitles:
                     form["speakers"] = "true"
                 if on_progress:
                     on_progress(0, up.size)
-                data, raw = self._client._json("POST", self._PREFIX, upload=up, form=form)
+                data, raw = self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits)
                 if on_progress:
                     on_progress(up.size, up.size)
                 return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
@@ -700,7 +738,7 @@ class Subtitles:
             body["translate"] = targets
         if speakers:
             body["speakers"] = True
-        data, raw = self._client._json("POST", self._PREFIX, json_body=body)
+        data, raw = self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits)
         return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
 
     def get(self, job_id: str) -> T.SubtitleJob:
@@ -742,10 +780,13 @@ class Subtitles:
         raw = self._client._request("GET", path, params=params, cap=core.MAX_TEXT_BYTES, accept="*/*")
         return str(raw.body.decode("utf-8", "replace"))
 
-    def translate(self, job_id: str, language: str) -> T.SubtitleJob:
+    def translate(self, job_id: str, language: str, *, max_credits: Optional[int] = None) -> T.SubtitleJob:
         """Translate a finished project into one more language (charged; then ``wait`` again)."""
         data, raw = self._client._json(
-            "POST", f"{self._PREFIX}/{core.path_id(job_id)}/translate", json_body={"language": language}
+            "POST",
+            f"{self._PREFIX}/{core.path_id(job_id)}/translate",
+            json_body={"language": language},
+            spend=max_credits,
         )
         return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
 
@@ -807,6 +848,7 @@ class Dub:
         filename: Optional[str] = None,
         chunked: Optional[bool] = None,
         on_progress: Optional[ProgressCallback] = None,
+        max_credits: Optional[int] = None,
     ) -> T.DubJob:
         """Start a dub (a job — see ``wait``). Charged per started minute up front.
 
@@ -814,6 +856,7 @@ class Dub:
         ``native``. ``rights_accepted=True`` is required: with it YOU confirm that you hold
         the rights to the content and to the voices in it.
         """
+        core.max_credits(max_credits)  # fail before any upload starts
         if rights_accepted is not True:
             raise ValueError(
                 "rights_accepted=True is required: you confirm you hold the rights to the content and the voices in it"
@@ -835,7 +878,7 @@ class Dub:
                     form["voice"] = voice
                 if on_progress:
                     on_progress(0, up.size)
-                data, raw = self._client._json("POST", self._PREFIX, upload=up, form=form)
+                data, raw = self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits)
                 if on_progress:
                     on_progress(up.size, up.size)
                 return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
@@ -845,7 +888,7 @@ class Dub:
             body["source"] = source
         if voice is not None:
             body["voice"] = voice
-        data, raw = self._client._json("POST", self._PREFIX, json_body=body)
+        data, raw = self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits)
         return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
 
     def get(self, job_id: str) -> T.DubJob:

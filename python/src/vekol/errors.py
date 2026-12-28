@@ -16,6 +16,7 @@ __all__ = [
     "BadRequestError",
     "AuthenticationError",
     "InsufficientCreditsError",
+    "MaxCreditsExceededError",
     "PermissionDeniedError",
     "NotFoundError",
     "RateLimitError",
@@ -97,6 +98,18 @@ class AuthenticationError(APIStatusError):
 
 class InsufficientCreditsError(APIStatusError):
     """402 — the organization's wallet cannot pay for this call."""
+
+
+class MaxCreditsExceededError(APIStatusError):
+    """402 with ``MAX_CREDITS_EXCEEDED`` — the call would cost more than your ``max_credits``.
+
+    Nothing was charged. ``credits`` is what the call would have cost. This is a sibling of
+    ``InsufficientCreditsError``, not a subclass: the wallet may be full, the limit is yours.
+    """
+
+    def __init__(self, message: str, *, credits: Optional[int] = None, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.credits = credits
 
 
 class PermissionDeniedError(APIStatusError):
