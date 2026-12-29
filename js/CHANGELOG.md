@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Method descriptions and the README show the current prices: translation 1 credit per 150
+  characters and spelling / grammar 1 per 200 (at least 2 per request), subtitle translation 6 per
+  minute. No change in behaviour.
+
 ## 0.2.0
 
 - Every call that spends credits (and `dub.updateLines`) sends an `Idempotency-Key`: a fresh
