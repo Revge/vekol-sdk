@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- Every paid call is sent with an `Idempotency-Key` (a fresh key per call, the same key for each
+  retry), so the server charges it once. Pass your own with `idempotency_key=`.
+- New retry rule: timeouts, dropped connections and 5xx answers on paid calls are now retried
+  automatically (they used to be raised at once). `409 IDEMPOTENCY_IN_PROGRESS` is waited out for
+  up to about 60 s.
+- `IdempotencyError` for a key reused with a different request, for an answer that cannot be sent
+  again (audio: the request ran and was charged once, its answer was lost), and for a first
+  request still running after the wait.
+- Results have `replayed` (true when the server answered from a stored result); errors of paid
+  calls have `idempotency_key`.
+- `dub.update_lines` accepts `idempotency_key=` and is retried like the other paid calls.
+
 ## 0.1.2
 
 - Package page: link to Revge; install hint for systems without a `pip` command.

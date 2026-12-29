@@ -55,7 +55,8 @@ asyncio.run(main())
 ```
 
 Results that cost credits carry `credits_charged` and `credits_balance` (from the
-`X-Vekol-Credits-Charged` / `X-Vekol-Credits-Balance` headers).
+`X-Vekol-Credits-Charged` / `X-Vekol-Credits-Balance` headers). `replayed` is `True` when the
+server answered from a stored result instead of doing the work again (see [Retries](#retries)).
 
 ## Text to speech
 
@@ -253,6 +254,7 @@ except vekol.APIConnectionError:
 | `AuthenticationError` | 401 — missing or invalid key |
 | `InsufficientCreditsError` | 402 |
 | `MaxCreditsExceededError` | 402 with `MAX_CREDITS_EXCEEDED` — over your `max_credits` (`.credits`) |
+| `IdempotencyError` | 422 `IDEMPOTENCY_KEY_REUSED`, 409 `IDEMPOTENCY_NOT_REPLAYABLE`, or 409 `IDEMPOTENCY_IN_PROGRESS` after waiting (a `BadRequestError`) |
 | `PermissionDeniedError` | 403 — key scope or IP allow-list |
 | `NotFoundError` | 404 |
 | `RateLimitError` | 429 (`.retry_after`) |
@@ -263,29 +265,34 @@ except vekol.APIConnectionError:
 | `APIResponseValidationError` | an answer that is not what the contract says |
 | `JobFailedError`, `JobTimeoutError` | from `wait()` |
 
-All inherit from `VekolError` and carry `status`, `message`, `error_code`, `method`, `url`. The API
+All inherit from `VekolError` and carry `status`, `message`, `error_code`, `method`, `url` and,
+for paid calls, the `idempotency_key` that was sent. The API
 key and signed tokens never appear in them.
 
 ## Retries
 
-The rule is built around one question: **could the call have been charged?**
+Every paid call is sent with an `Idempotency-Key` header: a fresh random key for each call you
+make, the same key for every automatic retry of that call. The server runs and charges a key
+once; the same key again returns the stored answer (`result.replayed` is `True`) — no second job,
+no second charge. That makes a lost answer safe to ask for again.
 
 | What happened | Retried automatically? |
 |---|---|
-| Could not connect (nothing was sent) | Yes, every call |
-| `429` | Yes, every call — the limiter answers before any work. Waits what the server asks (`Retry-After` / `RateLimit` reset); if that is more than `max_retry_after` (60 s) the error is raised at once |
-| `503` with `warming: true` | Yes, every call — answered before any charge. Retried every `warming_interval` (5 s) for up to `warming_timeout` (120 s); does not count against `max_retries` |
-| Timeout or broken connection **after** the request was sent | Only calls that are safe to repeat |
-| `500`, `502`, `503` (not warming), `504`, `408` | Only calls that are safe to repeat |
+| Could not connect (nothing was sent) | Yes |
+| Timeout or broken connection after the request was sent | Yes — paid calls with the same key |
+| `500`, `502`, `503`, `504`, `408` | Yes — paid calls with the same key |
+| `429` | Yes. Waits what the server asks (`Retry-After` / `RateLimit` reset); if that is more than `max_retry_after` (60 s) the error is raised at once |
+| `503` with `warming: true` | Yes, every `warming_interval` (5 s) for up to `warming_timeout` (120 s); does not count against `max_retries` |
+| `409` `IDEMPOTENCY_IN_PROGRESS` (the first request with the key is still running) | Waits `Retry-After` and asks again, for up to about 60 s in total; then `IdempotencyError`. Does not count against `max_retries` |
+| `422` `IDEMPOTENCY_KEY_REUSED`, `409` `IDEMPOTENCY_NOT_REPLAYABLE` | Never — `IdempotencyError` |
 | Any other `4xx`, any `3xx` | Never |
 | A TTS stream cut after audio started | Never |
 
-Safe to repeat: every `GET` and `DELETE`, one piece of a chunked upload (the server ignores a
-piece it already has) and `stt.realtime` (free). **Not** safe to repeat, so never retried once the
-request may have reached the server: TTS, STT, translate, spell, grammar, OCR, creating a voice,
-starting a subtitle or dub job, adding a translation, editing dub lines. After a timeout or a 5xx
-on one of those the server may still have done — and charged — the work, and a second attempt
-could be charged again; you get the error and decide.
+Which calls carry a key: `tts.create`, `tts.stream`, `stt.transcribe`, `translate`, `spell`,
+`grammar`, `ocr`, `voices.create`, `subtitles.create`, `subtitles.translate`, `dub.create` and
+`dub.update_lines`. Calls without one are retried only where repeating is harmless anyway: every
+`GET` and `DELETE`, one piece of a chunked upload and `stt.realtime`. Making a stream token carries
+no key and is not repeated after it may have reached the server.
 
 Retries use exponential backoff with jitter (0.5 s, 1 s, 2 s … capped at 8 s), at most
 `max_retries` times (default 2).
@@ -295,6 +302,47 @@ client = Vekol(max_retries=0)                         # no automatic retries
 client = Vekol(warming_timeout=0)                     # raise EngineWarmingError at once
 patient = client.with_options(timeout=300, max_retries=4)
 ```
+
+### Your own key
+
+Pass `idempotency_key=` (8–128 characters of `A-Z a-z 0-9 _ - : .`) to make a call safe to repeat
+from YOUR code too — after a crash, from a queue worker, from a second process:
+
+```python
+job = client.dub.create("clip.mp4", target="ckb", rights_accepted=True,
+                        idempotency_key=f"dub:{order_id}")
+if job.replayed:
+    print("this dub was already started; nothing new was charged")
+```
+
+When a call fails, the error carries the key it used, so you can ask again later without risking a
+second charge:
+
+```python
+try:
+    result = client.translate(text, target="ckb")
+except vekol.APIConnectionError as err:
+    result = client.translate(text, target="ckb", idempotency_key=err.idempotency_key)
+```
+
+Good to know:
+
+- A key is remembered for 24 hours and belongs to one request. The same key with a different
+  request is refused (`IdempotencyError`, `IDEMPOTENCY_KEY_REUSED`).
+- **Never reuse a key for a different file.** For uploads the server can compare requests only by
+  size and type, so it cannot always tell two files apart.
+- A retry of an upload sends the same bytes again. Paths and bytes are read again; a stream that
+  cannot be rewound is read into memory once (up to 95 MB) so it can be. If a file object can no
+  longer be rewound when a retry is due, the call is not retried and the first error is raised.
+- **Audio is not stored.** `tts.create` and `tts.stream` are retried with the same key like every
+  paid call, and a retry can never be charged twice. But if the first attempt did finish on the
+  server and only its answer was lost on the way, the server cannot send that audio again: the
+  retry gets `409` `IDEMPOTENCY_NOT_REPLAYABLE` and the SDK raises `IdempotencyError`. It means:
+  that request ran and was charged once, nothing was charged now, and the audio is gone — make
+  the call again (a new request with a new key, charged) to get it. The same applies to a JSON
+  answer larger than 256 KB.
+- A request that failed releases its key, so a retry after a `5xx` runs normally and is charged once.
+- A TTS stream is retried only before its first byte reaches you.
 
 ## Timeouts
 

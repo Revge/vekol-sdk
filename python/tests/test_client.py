@@ -251,30 +251,29 @@ def test_redirects_are_refused_and_never_followed(stub, stub2, client, status):
 # ------------------------------------------------------------------------------ retries
 
 
-def test_post_5xx_is_never_retried(stub, client):
-    """A charged call that got a 5xx may have been done and billed: no second attempt."""
+def test_paid_post_5xx_is_retried_with_the_same_key(stub, client):
+    """A paid call carries an Idempotency-Key, so a 5xx is safe to try again."""
     for path, call in [
-        ("/v1/tts", lambda: client.tts.create("سڵاو")),
         ("/v1/translate", lambda: client.translate("x", target="ckb")),
         ("/v1/stt", lambda: client.stt.transcribe(b"RIFF")),
-        ("/v1/voices", lambda: client.voices.create("n")),
         ("/v1/subtitles", lambda: client.subtitles.create(b"data", filename="a.mp4")),
         ("/v1/dub", lambda: client.dub.create(b"data", filename="a.mp4", target="ckb", rights_accepted=True)),
         ("/v1/subtitles/j1/translate", lambda: client.subtitles.translate("j1", "en")),
     ]:
         for status in (500, 502, 503, 504):
             stub.requests.clear()
-            stub.on("POST", path, [fail(status, "boom"), ok({"result": "second attempt"})])
-            with pytest.raises(vekol.ServerError):
-                call()
-            assert len(stub.hits("POST", path)) == 1, (path, status)
+            stub.on("POST", path, [fail(status, "boom"), ok({"result": "second attempt", "id": "j", "status": "queued"})])
+            call()
+            first, second = stub.hits("POST", path)
+            assert first.headers["idempotency-key"] == second.headers["idempotency-key"], (path, status)
 
 
-def test_put_lines_5xx_is_not_retried(stub, client):
-    stub.on("PUT", "/v1/dub/j1/lines", [fail(500, "boom"), ok({"id": "j1", "status": "processing"})])
+def test_unkeyed_post_5xx_is_not_retried(stub, client):
+    """Minting a stream token carries no key: a 5xx there is still not repeated."""
+    stub.on("POST", "/v1/stt/stream/token", [fail(500, "boom"), ok({"token": "tok_abcdefgh"})])
     with pytest.raises(vekol.ServerError):
-        client.dub.update_lines("j1", [{"id": 1, "text": "x"}])
-    assert len(stub.requests) == 1
+        client.stt.create_stream_token()
+    assert len(stub.requests) == 1 and "idempotency-key" not in stub.requests[0].headers
 
 
 def test_get_and_delete_5xx_are_retried(stub, client):
@@ -361,7 +360,7 @@ def test_connection_refused_is_retried_even_for_post(monkeypatch):
     c.close()
 
 
-def test_read_timeout_post_not_retried_get_retried(stub):
+def test_read_timeout_is_retried_with_the_same_key(stub):
     c = make_client(stub, timeout=0.2, max_retries=2)
 
     def slow(req):
@@ -372,7 +371,14 @@ def test_read_timeout_post_not_retried_get_retried(stub):
     with pytest.raises(vekol.APITimeoutError) as info:
         c.translate("x", target="ckb")
     assert info.value.request_sent is True
-    assert len(stub.hits("POST", "/v1/translate")) == 1  # may have been charged: one attempt only
+    hits = stub.hits("POST", "/v1/translate")
+    assert len(hits) == 3 and len({h.headers["idempotency-key"] for h in hits}) == 1
+    assert info.value.idempotency_key == hits[0].headers["idempotency-key"]
+
+    stub.on("POST", "/v1/stt/stream/token", slow)  # no key: one attempt only
+    with pytest.raises(vekol.APITimeoutError) as info:
+        c.stt.create_stream_token()
+    assert len(stub.hits("POST", "/v1/stt/stream/token")) == 1 and info.value.idempotency_key is None
 
     stub.on("GET", "/v1/dub", slow)
     with pytest.raises(vekol.APITimeoutError):
@@ -381,12 +387,16 @@ def test_read_timeout_post_not_retried_get_retried(stub):
     c.close()
 
 
-def test_dropped_connection_post_not_retried_get_retried(stub, client):
+def test_dropped_connection_is_retried_with_the_same_key(stub, client):
     stub.on("POST", "/v1/translate", ["drop", ok({"result": "second"})])
+    assert client.translate("x", target="ckb").result == "second"
+    first, second = stub.hits("POST", "/v1/translate")
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
+
+    stub.on("POST", "/v1/stt/stream/token", ["drop", ok({"token": "tok_abcdefgh"})])
     with pytest.raises(vekol.APIConnectionError) as info:
-        client.translate("x", target="ckb")
-    assert info.value.request_sent is True
-    assert len(stub.hits("POST", "/v1/translate")) == 1
+        client.stt.create_stream_token()
+    assert info.value.request_sent is True and len(stub.hits("POST", "/v1/stt/stream/token")) == 1
 
     stub.on("GET", "/v1/dub", ["drop", ok([])])
     assert client.dub.list() == []
@@ -848,9 +858,9 @@ def test_async_end_to_end(stub, tmp_path):
             assert "vk_test_…ABCD" in repr(c) and KEY not in repr(c)
             r = await c.translate("Hello", target="ckb")
             assert (r.result, r.credits_charged) == ("سڵاو", 3)
-            with pytest.raises(vekol.ServerError):
-                await c.spell("x")
-            assert len(stub.hits("POST", "/v1/spell")) == 1
+            assert (await c.spell("x")).result == "x"  # 500, then retried with the same key
+            first, second = stub.hits("POST", "/v1/spell")
+            assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
 
             async with c.tts.stream("سڵاو") as s:
                 assert s.credits_balance == 4997

@@ -39,7 +39,9 @@ class AsyncVekol:
         timeout: Seconds to wait for the answer of a normal call (default 120).
         connect_timeout: Seconds to establish a connection (default 10).
         upload_timeout: Read/write timeout for calls that carry a file (default 600).
-        max_retries: Automatic retries (default 2). See "Retries" in the README for the exact rule.
+        max_retries: Automatic retries (default 2). Paid calls carry an ``Idempotency-Key`` (the
+            same one on every retry), so they are retried too without a second charge. See
+            "Retries" in the README for the exact rule.
         warming_timeout: How long to keep waiting while an engine starts (503 warming), in
             seconds (default 120, 0 = raise ``EngineWarmingError`` at once).
         warming_interval: Pause between two attempts while an engine starts (default 5).
@@ -86,6 +88,7 @@ class AsyncVekol:
             max_credits=core.max_credits(max_credits),
         )
         self._backoff_base = 0.5
+        self._in_progress_timeout = 60.0
         self._single_upload_limit = core.SINGLE_UPLOAD_LIMIT
         self._closed = False
         # TLS verification is always on and redirects are never followed: there is
@@ -123,6 +126,7 @@ class AsyncVekol:
         options = {**self._options, **overrides}
         clone = type(self)(self._api_key, **options)
         clone._backoff_base = self._backoff_base
+        clone._in_progress_timeout = self._in_progress_timeout
         clone._single_upload_limit = self._single_upload_limit
         return clone
 
@@ -140,34 +144,49 @@ class AsyncVekol:
     # ------------------------------------------------------------- language
 
     async def translate(
-        self, text: str, *, target: str, source: Optional[str] = None, max_credits: Optional[int] = None
+        self,
+        text: str,
+        *,
+        target: str,
+        source: Optional[str] = None,
+        max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.TextResult:
         """Translate ``text`` into ``target`` (a code such as ``ckb``, ``en``, ``ar``)."""
         body: Dict[str, Any] = {"text": text, "target": target}
         if source is not None:
             body["source"] = source
-        return await self._text_result("/v1/translate", json_body=body, spend=max_credits)
+        return await self._text_result("/v1/translate", json_body=body, spend=max_credits, idem=idempotency_key)
 
-    async def spell(self, text: str, *, max_credits: Optional[int] = None) -> T.TextResult:
+    async def spell(
+        self, text: str, *, max_credits: Optional[int] = None, idempotency_key: Optional[str] = None
+    ) -> T.TextResult:
         """Correct the spelling of Kurdish text."""
-        return await self._text_result("/v1/spell", json_body={"text": text}, spend=max_credits)
+        return await self._text_result("/v1/spell", json_body={"text": text}, spend=max_credits, idem=idempotency_key)
 
-    async def grammar(self, text: str, *, max_credits: Optional[int] = None) -> T.TextResult:
+    async def grammar(
+        self, text: str, *, max_credits: Optional[int] = None, idempotency_key: Optional[str] = None
+    ) -> T.TextResult:
         """Correct the grammar of Kurdish text."""
-        return await self._text_result("/v1/grammar", json_body={"text": text}, spend=max_credits)
+        return await self._text_result("/v1/grammar", json_body={"text": text}, spend=max_credits, idem=idempotency_key)
 
     async def ocr(
-        self, image: FileInput, *, filename: Optional[str] = None, max_credits: Optional[int] = None
+        self,
+        image: FileInput,
+        *,
+        filename: Optional[str] = None,
+        max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.TextResult:
         """Read the Kurdish text in an image (png, jpg, webp)."""
         upload = Upload(image, filename, default_name="image.png")
-        return await self._text_result("/v1/ocr", upload=upload, upload_field="image", spend=max_credits)
+        return await self._text_result("/v1/ocr", upload=upload, upload_field="image", spend=max_credits, idem=idempotency_key)
 
     async def _text_result(self, path: str, **kwargs: Any) -> T.TextResult:
         raw = await self._request("POST", path, **kwargs)
         data = core.expect_object(core.unwrap(raw.body, "POST", raw.url), "POST", raw.url)
         charged, balance = core.credits(raw.headers)
-        return T.TextResult(result=T._s(data.get("result")), credits_charged=charged, credits_balance=balance)
+        return T.TextResult(result=T._s(data.get("result")), credits_charged=charged, credits_balance=balance, replayed=core.replayed(raw.headers))
 
     # ------------------------------------------------------------ transport
 
@@ -218,8 +237,19 @@ class AsyncVekol:
         absolute_url: Optional[str] = None,
         auth: bool = True,
         spend: Any = core.FREE,
+        idem: Any = core.FREE,
     ) -> Any:
         """Send one API call with the retry rule (see README "Retries").
+
+        The rule, per failure:
+
+        - nothing was sent (connect error), 429, 503 warming: every call is tried again;
+        - timeout / broken connection after sending, 5xx, 408: tried again when the call is
+          ``idempotent`` (reads, deletes, upload chunks) or keyed (``idem`` — a paid call,
+          sent with one ``Idempotency-Key`` that stays the same on every attempt);
+        - 409 ``IDEMPOTENCY_IN_PROGRESS``: waited out for up to ``_in_progress_timeout`` s;
+        - other 4xx, 3xx, 422 ``IDEMPOTENCY_KEY_REUSED``, 409 ``IDEMPOTENCY_NOT_REPLAYABLE``: raised;
+        - an upload whose source can no longer be rewound is not sent again.
 
         Returns a ``_Raw`` (body read, capped) or, with ``stream=True``, the open
         ``httpx.Response`` of a 2xx answer — the caller must close it.
@@ -238,8 +268,14 @@ class AsyncVekol:
             limit = core.max_credits(spend)
             if limit is None:
                 limit = o["max_credits"]
+        # A keyed call passes idem=<its idempotency_key or None>. The key is fixed HERE, once,
+        # so every retry of this call carries the same one and the server charges it once.
+        key: Optional[str] = None if idem is core.FREE else core.idempotency_key(idem)
+        repeatable = idempotent or key is not None
         attempt = 0
         warming_since: Optional[float] = None
+        busy_since: Optional[float] = None
+        last_error: Optional[E.VekolError] = None
 
         while True:
             reader = None
@@ -250,9 +286,19 @@ class AsyncVekol:
                 headers = self._headers(auth, accept)
                 if limit is not None:
                     headers["X-Vekol-Max-Credits"] = str(limit)
+                if key is not None:
+                    headers["Idempotency-Key"] = key
                 kwargs: Dict[str, Any] = {}
                 if upload is not None:
-                    reader = upload.open()
+                    try:
+                        reader = upload.open()
+                    except (OSError, ValueError):
+                        # A retry must send the SAME bytes. If the source cannot be rewound,
+                        # give up with the error of the attempt that failed.
+                        if last_error is not None:
+                            last_error.idempotency_key = key
+                            raise last_error from None
+                        raise
                     kwargs["files"] = {upload_field: (upload.name, reader, upload.content_type)}
                     if form:
                         kwargs["data"] = dict(form)
@@ -300,6 +346,33 @@ class AsyncVekol:
                 left = o["warming_timeout"] - (now - warming_since)
                 if left > 0:
                     delay = min(o["warming_interval"], left)
+            elif isinstance(error, E.IdempotencyError):
+                # KEY_REUSED and NOT_REPLAYABLE are final. IN_PROGRESS means the first request
+                # with this key is still running: wait for it (own budget, not counted as a retry).
+                if error.error_code == "IDEMPOTENCY_IN_PROGRESS" and key is not None:
+                    now = time.monotonic()
+                    if busy_since is None:
+                        busy_since = now
+                    left = self._in_progress_timeout - (now - busy_since)
+                    if left > 0:
+                        hint = 5.0 if error.retry_after is None else error.retry_after
+                        delay = min(max(hint, self._backoff_base), left)
+                    else:
+                        error = E.IdempotencyError(
+                            f"The first request with this idempotency key was still running after "
+                            f"{self._in_progress_timeout:g} s. It was not sent a second time; ask again "
+                            "later with the same idempotency_key to get its answer.",
+                            retry_after=error.retry_after,
+                            status=error.status,
+                            error_code=error.error_code,
+                            method=method,
+                            url=safe,
+                            body=error.body,
+                        )
+                elif error.error_code == "IDEMPOTENCY_NOT_REPLAYABLE" and last_error is not None:
+                    # Our own earlier attempt did finish on the server; only its answer was lost.
+                    error.message = core.NOT_REPLAYABLE_AFTER_RETRY
+                    error.args = (error.message,)
             elif attempt < o["max_retries"]:
                 wait = core.backoff(attempt, self._backoff_base)
                 if isinstance(error, E.RateLimitError):
@@ -308,16 +381,19 @@ class AsyncVekol:
                     if wait <= o["max_retry_after"]:
                         delay = wait
                 elif isinstance(error, E.APIConnectionError):
-                    # Safe when nothing was sent; otherwise only for calls that are safe to repeat.
-                    if not error.request_sent or idempotent:
+                    # Safe when nothing was sent; otherwise only for calls that are safe to repeat
+                    # (reads, deletes, upload chunks) or that carry an idempotency key.
+                    if not error.request_sent or repeatable:
                         delay = wait
-                elif isinstance(error, E.APIStatusError) and idempotent:
+                elif isinstance(error, E.APIStatusError) and repeatable:
                     if error.status is not None and (error.status >= 500 or error.status == 408):
                         delay = wait
                 if delay is not None:
                     attempt += 1
             if delay is None:
+                error.idempotency_key = key
                 raise error
+            last_error = error
             await asyncio.sleep(delay)
 
     async def _json(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -398,10 +474,18 @@ class AsyncVekol:
 class AsyncTTSStream:
     """Audio arriving in pieces. Use as a context manager and iterate, or call ``stream_to_file``."""
 
-    def __init__(self, client: AsyncVekol, body: Dict[str, Any], max_credits: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        client: AsyncVekol,
+        body: Dict[str, Any],
+        max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> None:
         self._client = client
         self._body = body
         self._max_credits = core.max_credits(max_credits)
+        # One key for the life of this stream object: opening it is one logical call.
+        self._idem = core.idempotency_key(idempotency_key)
         self._resp: Optional[httpx.Response] = None
         self._iter: Optional[Any] = None
         self._done = False
@@ -411,18 +495,25 @@ class AsyncTTSStream:
         self.sample_rate: Optional[int] = None
         self.credits_charged: Optional[int] = None
         self.credits_balance: Optional[int] = None
+        self.replayed = False
         self.bytes_received = 0
 
     async def open(self) -> "AsyncTTSStream":
         """Send the request (done for you by ``with`` / iteration / ``stream_to_file``)."""
         if self._resp is None and not self._done:
             resp = await self._client._request(
-                "POST", "/v1/tts/stream", json_body=self._body, stream=True, accept="*/*", spend=self._max_credits
+                "POST",
+                "/v1/tts/stream",
+                json_body=self._body,
+                stream=True,
+                accept="*/*",
+                spend=self._max_credits,
+                idem=self._idem,
             )
             self._resp = resp
             self.content_type = resp.headers.get("content-type")
             self.sample_rate = core.int_header(resp.headers, "x-vekol-sample-rate")
-            self.credits_charged, self.credits_balance = core.credits(resp.headers)
+            self.credits_charged, self.credits_balance, self.replayed = core.meta(resp.headers)
             self._iter = resp.aiter_bytes()
         return self
 
@@ -519,6 +610,7 @@ class AsyncTTS:
         quality: Optional[str] = None,
         speed: Optional[float] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.TTSResult:
         """Synthesize ``text`` and return the whole clip (WAV).
 
@@ -532,7 +624,7 @@ class AsyncTTS:
             json_body=_tts_body(text, voice, language, quality, speed),
             cap=core.MAX_AUDIO_BYTES,
             accept="*/*",
-            spend=max_credits,
+            spend=max_credits, idem=idempotency_key,
         )
         charged, balance = core.credits(raw.headers)
         return T.TTSResult(
@@ -540,7 +632,7 @@ class AsyncTTS:
             content_type=raw.headers.get("content-type", "audio/wav"),
             duration_ms=core.int_header(raw.headers, "x-duration-ms"),
             credits_charged=charged,
-            credits_balance=balance,
+            credits_balance=balance, replayed=core.replayed(raw.headers),
         )
 
     def stream(
@@ -553,13 +645,15 @@ class AsyncTTS:
         speed: Optional[float] = None,
         format: Optional[str] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> AsyncTTSStream:
         """Synthesize ``text`` and receive the audio sentence by sentence.
 
         ``format`` is ``mp3`` (default) | ``pcm`` | ``wav``. Nothing is sent until the
         returned stream is entered, iterated or written to a file.
         """
-        return AsyncTTSStream(self._client, _tts_body(text, voice, language, quality, speed, format), max_credits)
+        return AsyncTTSStream(self._client, _tts_body(text, voice, language, quality, speed, format), max_credits, idempotency_key
+        )
 
 
 class AsyncVoices:
@@ -575,6 +669,7 @@ class AsyncVoices:
         pitch: Optional[str] = None,
         accent: Optional[str] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.Voice:
         """Design a voice from attributes (charged). Use ``str(voice.id)`` as ``voice`` in TTS."""
         if not isinstance(name, str) or not name.strip():
@@ -583,7 +678,7 @@ class AsyncVoices:
         for key, value in (("gender", gender), ("age", age), ("pitch", pitch), ("accent", accent)):
             if value is not None:
                 body[key] = value
-        data, raw = await self._client._json("POST", "/v1/voices", json_body=body, spend=max_credits)
+        data, raw = await self._client._json("POST", "/v1/voices", json_body=body, spend=max_credits, idem=idempotency_key)
         d = core.expect_object(data, "POST", raw.url)
         charged, balance = core.credits(raw.headers)
         return T.Voice(
@@ -591,7 +686,7 @@ class AsyncVoices:
             name=T._s(d.get("name")),
             type=T._s(d.get("type")),
             credits_charged=charged,
-            credits_balance=balance,
+            credits_balance=balance, replayed=core.replayed(raw.headers),
             raw=d,
         )
 
@@ -604,11 +699,11 @@ class AsyncSTT:
         self._client = client
 
     async def _transcribe(
-        self, path: str, upload: Upload, language: Optional[str], idempotent: bool, spend: Any
+        self, path: str, upload: Upload, language: Optional[str], idempotent: bool, spend: Any, idem: Any
     ) -> T.Transcription:
         form = {"language": language} if language is not None else None
         data, raw = await self._client._json(
-            "POST", path, upload=upload, upload_field="audio", form=form, idempotent=idempotent, spend=spend
+            "POST", path, upload=upload, upload_field="audio", form=form, idempotent=idempotent, spend=spend, idem=idem
         )
         d = core.expect_object(data, "POST", raw.url)
         charged, balance = core.credits(raw.headers)
@@ -617,7 +712,7 @@ class AsyncSTT:
             text=T._s(d.get("text")),
             duration_ms=T._i(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) else None,
             credits_charged=charged,
-            credits_balance=balance,
+            credits_balance=balance, replayed=core.replayed(raw.headers),
         )
 
     async def transcribe(
@@ -627,10 +722,11 @@ class AsyncSTT:
         language: Optional[str] = None,
         filename: Optional[str] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.Transcription:
         """Transcribe an audio file (up to 10 minutes). ``language``: ``ckb`` (default) | ``ar`` | ``en``."""
         return await self._transcribe(
-            "/v1/stt", Upload(file, filename, default_name="audio.wav"), language, False, max_credits
+            "/v1/stt", Upload(file, filename, default_name="audio.wav"), language, False, max_credits, idempotency_key
         )
 
     async def realtime(self, file: FileInput, *, filename: Optional[str] = None) -> T.Transcription:
@@ -639,7 +735,7 @@ class AsyncSTT:
         For a live microphone prefer ``stream()``.
         """
         return await self._transcribe(
-            "/v1/stt/realtime", Upload(file, filename, default_name="audio.wav"), None, True, core.FREE
+            "/v1/stt/realtime", Upload(file, filename, default_name="audio.wav"), None, True, core.FREE, core.FREE
         )
 
     async def create_stream_token(self) -> T.StreamToken:
@@ -703,6 +799,7 @@ class AsyncSubtitles:
         chunked: Optional[bool] = None,
         on_progress: Optional[ProgressCallback] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.SubtitleJob:
         """Start a subtitle project (a job — see ``wait``).
 
@@ -712,6 +809,7 @@ class AsyncSubtitles:
         to translate into, ``speakers=True`` tells the speakers apart.
         """
         core.max_credits(max_credits)  # fail before any upload starts
+        idempotency_key = core.idempotency_key(idempotency_key)
         targets = core.language_list(translate)
         if (file is None) == (upload_id is None):
             raise ValueError("Pass exactly one of file or upload_id")
@@ -728,10 +826,10 @@ class AsyncSubtitles:
                     form["speakers"] = "true"
                 if on_progress:
                     on_progress(0, up.size)
-                data, raw = await self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits)
+                data, raw = await self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits, idem=idempotency_key)
                 if on_progress:
                     on_progress(up.size, up.size)
-                return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
+                return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
             upload_id = await self._client._chunked_upload(self._PREFIX, up, on_progress)
         body: Dict[str, Any] = {"uploadId": upload_id}
         if language is not None:
@@ -740,8 +838,8 @@ class AsyncSubtitles:
             body["translate"] = targets
         if speakers:
             body["speakers"] = True
-        data, raw = await self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits)
-        return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
+        data, raw = await self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits, idem=idempotency_key)
+        return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
 
     async def get(self, job_id: str) -> T.SubtitleJob:
         data, raw = await self._client._json("GET", f"{self._PREFIX}/{core.path_id(job_id)}")
@@ -782,15 +880,22 @@ class AsyncSubtitles:
         raw = await self._client._request("GET", path, params=params, cap=core.MAX_TEXT_BYTES, accept="*/*")
         return str(raw.body.decode("utf-8", "replace"))
 
-    async def translate(self, job_id: str, language: str, *, max_credits: Optional[int] = None) -> T.SubtitleJob:
+    async def translate(
+        self,
+        job_id: str,
+        language: str,
+        *,
+        max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> T.SubtitleJob:
         """Translate a finished project into one more language (charged; then ``wait`` again)."""
         data, raw = await self._client._json(
             "POST",
             f"{self._PREFIX}/{core.path_id(job_id)}/translate",
             json_body={"language": language},
-            spend=max_credits,
+            spend=max_credits, idem=idempotency_key,
         )
-        return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
+        return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
 
     async def delete(self, job_id: str) -> None:
         await self._client._json("DELETE", f"{self._PREFIX}/{core.path_id(job_id)}")
@@ -851,6 +956,7 @@ class AsyncDub:
         chunked: Optional[bool] = None,
         on_progress: Optional[ProgressCallback] = None,
         max_credits: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T.DubJob:
         """Start a dub (a job — see ``wait``). Charged per started minute up front.
 
@@ -859,6 +965,7 @@ class AsyncDub:
         the rights to the content and to the voices in it.
         """
         core.max_credits(max_credits)  # fail before any upload starts
+        idempotency_key = core.idempotency_key(idempotency_key)
         if rights_accepted is not True:
             raise ValueError(
                 "rights_accepted=True is required: you confirm you hold the rights to the content and the voices in it"
@@ -880,18 +987,18 @@ class AsyncDub:
                     form["voice"] = voice
                 if on_progress:
                     on_progress(0, up.size)
-                data, raw = await self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits)
+                data, raw = await self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits, idem=idempotency_key)
                 if on_progress:
                     on_progress(up.size, up.size)
-                return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
+                return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
             upload_id = await self._client._chunked_upload(self._PREFIX, up, on_progress)
         body: Dict[str, Any] = {"uploadId": upload_id, "target": target, "rightsAccepted": True}
         if source is not None:
             body["source"] = source
         if voice is not None:
             body["voice"] = voice
-        data, raw = await self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits)
-        return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.credits(raw.headers))
+        data, raw = await self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits, idem=idempotency_key)
+        return T.DubJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
 
     async def get(self, job_id: str) -> T.DubJob:
         data, raw = await self._client._json("GET", f"{self._PREFIX}/{core.path_id(job_id)}")
@@ -906,7 +1013,9 @@ class AsyncDub:
         data, raw = await self._client._json("GET", f"{self._PREFIX}/{core.path_id(job_id)}/lines")
         return T.DubLines._from(core.expect_object(data, "GET", raw.url))
 
-    async def update_lines(self, job_id: str, edits: Sequence[Any]) -> T.DubJob:
+    async def update_lines(
+        self, job_id: str, edits: Sequence[Any], *, idempotency_key: Optional[str] = None
+    ) -> T.DubJob:
         """Change what some lines say; only those are voiced again (free; then ``wait`` again).
 
         ``edits`` is a list of ``{"id": line_id, "text": "new text"}`` (or ``(id, text)``
@@ -928,9 +1037,12 @@ class AsyncDub:
         if not clean or len(clean) > 2000:
             raise ValueError("edits must hold 1 to 2000 lines")
         data, raw = await self._client._json(
-            "PUT", f"{self._PREFIX}/{core.path_id(job_id)}/lines", json_body={"edits": clean}
+            "PUT",
+            f"{self._PREFIX}/{core.path_id(job_id)}/lines",
+            json_body={"edits": clean},
+            idem=idempotency_key,
         )
-        return T.DubJob._from(core.expect_object(data, "PUT", raw.url))
+        return T.DubJob._from(core.expect_object(data, "PUT", raw.url), None, None, core.replayed(raw.headers))
 
     async def delete(self, job_id: str) -> None:
         await self._client._json("DELETE", f"{self._PREFIX}/{core.path_id(job_id)}")

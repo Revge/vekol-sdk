@@ -78,6 +78,8 @@ class TTSResult:
     duration_ms: Optional[int] = None
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
 
     def __bytes__(self) -> bytes:
         return self.audio
@@ -102,6 +104,8 @@ class Voice:
     type: str
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -111,6 +115,8 @@ class Transcription:
     duration_ms: Optional[int] = None
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
 
     def __str__(self) -> str:
         return self.text
@@ -123,6 +129,8 @@ class TextResult:
     result: str
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
 
     def __str__(self) -> str:
         return self.result
@@ -167,10 +175,14 @@ class SubtitleJob:
     tracks: List[SubtitleTrackInfo] = field(default_factory=list)
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def _from(cls, data: Any, charged: Optional[int] = None, balance: Optional[int] = None) -> "SubtitleJob":
+    def _from(
+        cls, data: Any, charged: Optional[int] = None, balance: Optional[int] = None, replayed: bool = False
+    ) -> "SubtitleJob":
         d = _obj(data)
         tracks = []
         for t in _list(d.get("tracks")):
@@ -201,6 +213,7 @@ class SubtitleJob:
             tracks=tracks,
             credits_charged=charged,
             credits_balance=balance,
+            replayed=replayed,
             raw=d,
         )
 
@@ -275,10 +288,14 @@ class DubJob:
     file_url: Optional[str] = field(default=None, repr=False)
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``): nothing new was charged.
+    replayed: bool = False
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def _from(cls, data: Any, charged: Optional[int] = None, balance: Optional[int] = None) -> "DubJob":
+    def _from(
+        cls, data: Any, charged: Optional[int] = None, balance: Optional[int] = None, replayed: bool = False
+    ) -> "DubJob":
         d = _obj(data)
         return cls(
             id=_s(d.get("id")),
@@ -302,6 +319,7 @@ class DubJob:
             file_url=_opt_s(d.get("fileUrl")),
             credits_charged=charged,
             credits_balance=balance,
+            replayed=replayed,
             raw=d,
         )
 

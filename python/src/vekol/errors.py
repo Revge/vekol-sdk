@@ -17,6 +17,7 @@ __all__ = [
     "AuthenticationError",
     "InsufficientCreditsError",
     "MaxCreditsExceededError",
+    "IdempotencyError",
     "PermissionDeniedError",
     "NotFoundError",
     "RateLimitError",
@@ -48,6 +49,9 @@ class VekolError(Exception):
         self.error_code = error_code
         self.method = method
         self.url = url
+        #: The ``Idempotency-Key`` the failed call was sent with (``None`` for calls that
+        #: carry none). Pass it as ``idempotency_key=`` to ask again without a second charge.
+        self.idempotency_key: Optional[str] = None
 
     def __str__(self) -> str:
         parts = []
@@ -90,6 +94,21 @@ class APIStatusError(VekolError):
 
 class BadRequestError(APIStatusError):
     """400 / 409 / 413 / 422 — the request itself is wrong."""
+
+
+class IdempotencyError(BadRequestError):
+    """The server refused the call because of its ``Idempotency-Key``. Never retried.
+
+    ``error_code`` says why: ``IDEMPOTENCY_KEY_REUSED`` (422 — the key was already used for
+    a different request), ``IDEMPOTENCY_NOT_REPLAYABLE`` (409 — the request with this key
+    already completed and was charged, and its answer — audio, or a very large result — cannot
+    be sent again; nothing was charged now) or ``IDEMPOTENCY_IN_PROGRESS`` (409 — the first
+    request with the key was still running when the SDK stopped waiting).
+    """
+
+    def __init__(self, message: str, *, retry_after: Optional[float] = None, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.retry_after = retry_after
 
 
 class AuthenticationError(APIStatusError):

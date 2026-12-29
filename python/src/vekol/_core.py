@@ -8,6 +8,7 @@ import mimetypes
 import os
 import random
 import re
+import uuid
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from typing import IO, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -156,6 +157,42 @@ def check_download_url(url: Any, base_host: str, base_is_local: bool, extra_host
     return url
 
 
+IDEMPOTENCY_CODES = frozenset(
+    {"IDEMPOTENCY_IN_PROGRESS", "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_NOT_REPLAYABLE"}
+)
+NOT_REPLAYABLE = (
+    "A request with this idempotency key already completed and was charged, and its answer "
+    "(audio, or a very large result) cannot be sent a second time. Nothing was charged now. "
+    "To get the result, send a new request with a new idempotency key — that one is charged."
+)
+NOT_REPLAYABLE_AFTER_RETRY = (
+    "The first attempt of this call completed and was charged, but its answer (audio, or a very "
+    "large result) was lost with the connection and the server cannot send it again. The retry "
+    "was not charged. To get the result, make the call again — a new request with a new "
+    "idempotency key, which is charged."
+)
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_\-:.]{8,128}$")
+
+
+def idempotency_key(value: Any) -> str:
+    """The caller's key, validated — or a fresh random one when ``None``."""
+    if value is None:
+        return uuid.uuid4().hex
+    if not isinstance(value, str) or not _IDEMPOTENCY_KEY_RE.match(value):
+        raise ValueError("idempotency_key must be 8 to 128 characters of A-Z a-z 0-9 _ - : .")
+    return value
+
+
+def replayed(headers: Mapping[str, str]) -> bool:
+    """True when the server answered from a stored result (``Idempotent-Replayed: true``)."""
+    return (headers.get("idempotent-replayed") or "").strip().lower() == "true"
+
+
+def meta(headers: Mapping[str, str]) -> Tuple[Optional[int], Optional[int], bool]:
+    charged, balance = credits(headers)
+    return charged, balance, replayed(headers)
+
+
 class _Free:
     """Marks a call that costs nothing (no spending-limit header is sent)."""
 
@@ -262,6 +299,10 @@ def error_from_response(
             "(a redirect could carry your API key to another host). Check base_url.",
             **common,
         )
+    if status in (409, 422) and code == "IDEMPOTENCY_NOT_REPLAYABLE":
+        return E.IdempotencyError(NOT_REPLAYABLE, **common)
+    if status in (409, 422) and code in IDEMPOTENCY_CODES:
+        return E.IdempotencyError(message, retry_after=retry_after(headers), **common)
     if status == 401:
         return E.AuthenticationError(message, **common)
     if status == 402:
@@ -453,6 +494,7 @@ class Upload:
         if self._path is not None:
             return open(self._path, "rb")
         assert self._fh is not None
+        # Raises OSError / ValueError when the caller's file can no longer be rewound.
         return _Window(self._fh, self._start, self.size)  # type: ignore[return-value]
 
     def release(self, fh: Optional[IO[bytes]]) -> None:
