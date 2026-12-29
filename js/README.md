@@ -141,7 +141,7 @@ await vekol.subtitles.translate(job.id, 'fa');                               // 
 ```
 
 Also `get(id)`, `list()`, `delete(id)`. Files above about 90 MB are uploaded in 8 MB pieces
-automatically. Up to 60 minutes; 5 credits per started minute plus 3 per minute per translation,
+automatically. Up to 60 minutes; 5 credits per started minute plus 6 per minute per translation,
 refunded if the job fails.
 
 ## Dubbing

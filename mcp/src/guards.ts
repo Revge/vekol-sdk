@@ -260,11 +260,11 @@ export async function createOutput(config: Config, session: Session, kind: Outpu
 /** Public list prices (credits). An organization's real prices come back with every call. */
 export const PRICES = {
   ttsCharsPerCredit: 150,
-  translateCharsPerCredit: 400,
-  grammarSpellCharsPerCredit: 500,
+  translateCharsPerCredit: 150,
+  grammarSpellCharsPerCredit: 200,
   sttPerMinute: 5,
   subtitlePerMinute: 5,
-  subtitleTranslatePerMinute: 3,
+  subtitleTranslatePerMinute: 6,
   dubPerMinute: 150,
   ocrMax: 6,
 } as const;

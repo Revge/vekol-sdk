@@ -366,7 +366,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     {
       title: 'Vekol: translate',
       description:
-        'Translate text to or from Kurdish (and between other languages). SPENDS CREDITS: 1 per 400 characters. ' +
+        'Translate text to or from Kurdish (and between other languages). SPENDS CREDITS: 1 per 150 characters. ' +
         'Returns the translation and the credits charged and left.',
       input: {
         text: text.describe('The text to translate, up to 20,000 characters.'),
@@ -384,14 +384,14 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
   textTool(
     'vekol_check_spelling',
     'Vekol: check spelling',
-    'Correct the spelling of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 500 characters. Returns the corrected text.',
+    'Correct the spelling of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters. Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
     (t, maxCredits) => vekol.spell(t, { maxCredits }),
   );
   textTool(
     'vekol_check_grammar',
     'Vekol: check grammar',
-    'Correct the grammar of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 500 characters. Returns the corrected text.',
+    'Correct the grammar of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters. Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
     (t, maxCredits) => vekol.grammar(t, { maxCredits }),
   );
@@ -439,7 +439,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       title: 'Vekol: create subtitles',
       description:
         'Start making timed subtitles for a video or audio file (up to 60 minutes, 1 GB) from an allowed folder, optionally ' +
-        'translated. SPENDS CREDITS: 5 per started minute, plus 3 per minute for EACH translation language; refunded if the ' +
+        'translated. SPENDS CREDITS: 5 per started minute, plus 6 per minute for EACH translation language; refunded if the ' +
         'job fails. Returns at once with a job id — the work takes minutes. Check it with vekol_subtitles_status (every ' +
         '10–20 seconds is plenty), then read the result with vekol_subtitles_get. Uploading a large file can itself take a while.',
       input: {
@@ -520,7 +520,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     {
       title: 'Vekol: translate subtitles',
       description:
-        'Translate a FINISHED subtitle job into one more language. SPENDS CREDITS: 3 per started minute of the video; ' +
+        'Translate a FINISHED subtitle job into one more language. SPENDS CREDITS: 6 per started minute of the video; ' +
         'refunded if the translation fails. Returns at once; poll vekol_subtitles_status until the new language is "ready".',
       input: { id, language: lang.describe('Language to translate into (ckb, kmr, bad, ar, ar-iq, en, fa, tr …).') },
     },

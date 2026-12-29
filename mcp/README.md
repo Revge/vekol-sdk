@@ -74,14 +74,14 @@ Give the server a key of its own with only the scopes you need, so you can revok
 | `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder | 1 per 150 characters |
 | `vekol_list_voices` | The built-in voices (id, language, gender, style) | free |
 | `vekol_speech_to_text` | Audio file → text (wav, mp3, m4a, webm, ogg, flac; ≤ 25 MB, ≤ 10 min) | 5 per started minute |
-| `vekol_translate` | Translate text | 1 per 400 characters |
-| `vekol_check_spelling` | Correct Kurdish spelling | 1 per 500 characters |
-| `vekol_check_grammar` | Correct Kurdish grammar | 1 per 500 characters |
+| `vekol_translate` | Translate text | 1 per 150 characters |
+| `vekol_check_spelling` | Correct Kurdish spelling | 1 per 200 characters |
+| `vekol_check_grammar` | Correct Kurdish grammar | 1 per 200 characters |
 | `vekol_ocr` | Image → text (png, jpg, webp, heic, tiff; ≤ 15 MB) | 3 (6 above 2 megapixels) |
-| `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations | 5 per minute + 3 per minute per translation |
+| `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations | 5 per minute + 6 per minute per translation |
 | `vekol_subtitles_status` | Progress of a subtitle job | free |
 | `vekol_subtitles_get` | Read a finished track as srt, vtt, txt or json (inline when short, else saved) | free |
-| `vekol_subtitles_translate` | Add a language to a finished job | 3 per minute |
+| `vekol_subtitles_translate` | Add a language to a finished job | 6 per minute |
 | `vekol_dub_create` | Start dubbing a video/audio file (≤ 15 min, ≤ 500 MB) into another language | 150 per minute |
 | `vekol_dub_status` | Progress of a dub | free |
 | `vekol_dub_download` | Save the finished dub into the output folder | free |
