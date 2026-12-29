@@ -18,6 +18,8 @@ pip install vekol                # everything except live speech-to-text
 pip install 'vekol[realtime]'    # + live speech-to-text (adds the websockets package)
 ```
 
+No `pip` command (common on macOS)? Use `python3 -m pip install vekol`.
+
 Python 3.9 or newer. The only required dependency is `httpx`.
 
 ## Quick start

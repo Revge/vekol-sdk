@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Package page: link to Revge; install hint for systems without a `pip` command.
+
 ## 0.1.1
 
 - Package page: Vekol logo, author.
