@@ -10,6 +10,7 @@ import {
   AuthenticationError,
   BadRequestError,
   EngineWarmingError,
+  IdempotencyError,
   InsufficientCreditsError,
   MaxCreditsExceededError,
   NotFoundError,
@@ -35,13 +36,13 @@ test('JSON envelope is unwrapped and the credit headers are read', async () => {
     json(200, ok({ result: 'سڵاو' }), { 'X-Vekol-Credits-Charged': '1', 'X-Vekol-Credits-Balance': '4999' });
   });
   const out = await client().translate({ text: 'Hello', target: 'ckb' });
-  assert.deepEqual(out, { result: 'سڵاو', creditsCharged: 1, creditsBalance: 4999 });
+  assert.deepEqual(out, { result: 'سڵاو', replayed: false, creditsCharged: 1, creditsBalance: 4999 });
 });
 
 test('spell and grammar send text; missing headers give null credits', async () => {
   route('POST /v1/spell', ({ json }) => json(200, ok({ result: 'a' })));
   route('POST /v1/grammar', ({ json }) => json(200, ok({ result: 'b' })));
-  assert.deepEqual(await client().spell('x'), { result: 'a', creditsCharged: null, creditsBalance: null });
+  assert.deepEqual(await client().spell('x'), { result: 'a', replayed: false, creditsCharged: null, creditsBalance: null });
   assert.equal((await client().grammar('x')).result, 'b');
   await assert.rejects(() => client().spell('  '), VekolError);
 });
@@ -111,7 +112,7 @@ test('streaming TTS hands the chunks over as they come', async () => {
   assert.ok(parts.length >= 2, 'arrived in pieces');
 });
 
-test('a stream cut midway throws APIConnectionError; an error before the first byte is a normal error and is not retried', async () => {
+test('a stream cut midway throws APIConnectionError and is never restarted; an error before the first byte is a normal error', async () => {
   route('POST /v1/tts/stream', ({ res }) => {
     res.writeHead(200, { 'content-type': 'audio/mpeg' });
     res.write('part');
@@ -122,10 +123,9 @@ test('a stream cut midway throws APIConnectionError; an error before the first b
     for await (const _ of out.stream) void _;
   }, APIConnectionError);
 
+  assert.equal(stub.count('POST /v1/tts/stream'), 2, 'the broken stream was not asked for again');
   route('POST /v1/tts/stream', ({ json }) => json(500, { success: false, message: 'boom' }));
-  const before = stub.count('POST /v1/tts/stream');
-  await assert.rejects(() => client().tts.stream({ text: 'hello' }), ServerError);
-  assert.equal(stub.count('POST /v1/tts/stream') - before, 1);
+  await assert.rejects(() => client({ maxRetries: 0 }).tts.stream({ text: 'hello' }), ServerError);
 });
 
 test('retry: 429 is retried and Retry-After is honoured', async () => {
@@ -170,24 +170,245 @@ test('retry: engine warming is waited out, within its own time limit', async () 
   assert.ok(Date.now() - t0 < 1000);
 });
 
-test('retry: a charged call is NOT sent again after a 5xx, a timeout or a dropped connection', async () => {
-  for (const status of [500, 502, 503, 504]) {
-    route('POST /v1/translate', ({ json }) => json(status, { success: false, message: 'x' }));
+const keyOf = (r) => r.headers['idempotency-key'];
+const last = (name, n) => stub.requests.filter((r) => `${r.method} ${r.path}` === name).slice(-n);
+
+test('idempotency: a charged call is retried after a 5xx, a dropped connection and a timeout — with the same key', async () => {
+  let n = 0;
+  route('POST /v1/translate', ({ req, json }) => {
+    n++;
+    if (n === 1) return json(502, { success: false, message: 'bad gateway' });
+    if (n === 2) return req.socket.destroy();
+    if (n === 3) return void setTimeout(() => json(200, ok({ result: 'too late' })), 500);
+    json(200, ok({ result: 'done' }), { 'Idempotent-Replayed': 'true', 'X-Vekol-Credits-Charged': '1', 'X-Vekol-Credits-Balance': '9' });
+  });
+  const out = await client({ maxRetries: 3 }).translate({ text: 'a', target: 'en', timeoutMs: 250 });
+  assert.deepEqual(out, { result: 'done', replayed: true, creditsCharged: 1, creditsBalance: 9 });
+  const keys = last('POST /v1/translate', 4).map(keyOf);
+  assert.equal(n, 4);
+  assert.match(keys[0], /^[A-Za-z0-9_\-:.]{8,128}$/);
+  assert.equal(new Set(keys).size, 1, 'one key for every attempt of one call');
+
+  // It stops at maxRetries, and a second call gets a key of its own.
+  n = -100;
+  route('POST /v1/translate', ({ json }) => json(500, { success: false, message: 'x' }));
+  const before = stub.count('POST /v1/translate');
+  await assert.rejects(() => client().translate({ text: 'a', target: 'en' }), ServerError);
+  assert.equal(stub.count('POST /v1/translate') - before, 3, 'one try + maxRetries (2)');
+  const second = last('POST /v1/translate', 3).map(keyOf);
+  assert.equal(new Set(second).size, 1);
+  assert.notEqual(second[0], keys[0], 'separate calls never share a key');
+  await assert.rejects(() => client({ maxRetries: 0 }).translate({ text: 'a', target: 'en' }), ServerError);
+  assert.equal(stub.count('POST /v1/translate') - before, 4);
+});
+
+test('idempotency: every paid call carries a key; reads, deletes, upload pieces, tokens and previews do not', async () => {
+  const seen = {};
+  const note = (name, status, data) => route(name, ({ req, res, json }) => {
+    (seen[name] ??= []).push(keyOf(req));
+    if (name.startsWith('POST /v1/tts')) return res.writeHead(200, { 'content-type': 'audio/wav' }).end('a');
+    json(status, ok(data));
+  });
+  note('POST /v1/tts', 200);
+  note('POST /v1/tts/stream', 200);
+  note('POST /v1/voices', 201, { id: 1, name: 'n', type: 'design' });
+  note('POST /v1/stt', 200, { text: '', durationMs: 0 });
+  note('POST /v1/stt/realtime', 200, { text: '', durationMs: 0 });
+  note('POST /v1/translate', 200, { result: '' });
+  note('POST /v1/spell', 200, { result: '' });
+  note('POST /v1/grammar', 200, { result: '' });
+  note('POST /v1/ocr', 200, { result: '' });
+  note('POST /v1/subtitles', 202, { id: 's' });
+  note('POST /v1/subtitles/s/translate', 202, { id: 's' });
+  note('POST /v1/dub', 201, { id: 'd' });
+  note('PUT /v1/dub/d/lines', 200, { id: 'd' });
+  note('GET /v1/dub/d', 200, { id: 'd' });
+  note('GET /v1/dub', 200, []);
+  note('DELETE /v1/dub/d', 200, null);
+  note('GET /v1/subtitles/s', 200, { id: 's' });
+  note('DELETE /v1/subtitles/s', 200, null);
+  note('POST /v1/stt/stream/token', 200, { token: 't', expiresIn: 60, url: '' });
+  note('POST /v1/dub/uploads', 200, { uploadId: 'u', chunkSize: 8 * 1024 * 1024 });
+  note('POST /v1/dub/uploads/u/chunk', 200, { received: 4 });
+  const c = client();
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  for (let round = 0; round < 2; round++) {
+    await c.tts.create({ text: 'a' });
+    await (await c.tts.stream({ text: 'a' })).stream.cancel();
+    await c.voices.create({ name: 'n' });
+    await c.stt.transcribe(bytes);
+    await c.stt.realtime(bytes);
+    await c.translate({ text: 'a', target: 'en' });
+    await c.spell('a');
+    await c.grammar('a');
+    await c.ocr(bytes);
+    await c.subtitles.create(bytes, { filename: 'a.mp4' });
+    await c.subtitles.translate('s', 'en');
+    await c.dub.create(bytes, { filename: 'a.mp4', target: 'ckb', rightsAccepted: true, chunked: true });
+    await c.dub.updateLines('d', [{ id: 1, text: 'x' }]);
+    await c.dub.get('d');
+    await c.dub.list();
+    await c.dub.delete('d');
+    await c.subtitles.get('s');
+    await c.subtitles.delete('s');
+    await c.stt.createStreamToken();
+  }
+  const keyed = ['POST /v1/tts', 'POST /v1/tts/stream', 'POST /v1/voices', 'POST /v1/stt', 'POST /v1/translate', 'POST /v1/spell', 'POST /v1/grammar', 'POST /v1/ocr', 'POST /v1/subtitles', 'POST /v1/subtitles/s/translate', 'POST /v1/dub', 'PUT /v1/dub/d/lines'];
+  assert.equal(Object.keys(seen).length, 21);
+  const all = [];
+  for (const [name, keys] of Object.entries(seen)) {
+    assert.equal(keys.length, 2, name);
+    if (keyed.includes(name)) {
+      for (const k of keys) assert.match(String(k), /^[A-Za-z0-9_\-:.]{8,128}$/, name);
+      all.push(...keys);
+    } else assert.deepEqual(keys, [undefined, undefined], name);
+  }
+  assert.equal(new Set(all).size, 24, 'every call has a key of its own');
+});
+
+test('idempotency: your own key is checked and sent; `replayed` tells a stored answer', async () => {
+  route('POST /v1/spell', ({ req, json }) => json(200, ok({ result: keyOf(req) }), { 'Idempotent-Replayed': 'true' }));
+  const mine = 'order-2026:12.29_A-7';
+  const out = await client().spell('a', { idempotencyKey: mine });
+  assert.deepEqual([out.result, out.replayed], [mine, true]);
+  route('PUT /v1/dub/d/lines', ({ json }) => json(200, ok({ id: 'd', status: 'processing' }), { 'Idempotent-Replayed': 'true' }));
+  assert.equal((await client().dub.updateLines('d', [{ id: 1, text: 'x' }], { idempotencyKey: mine })).replayed, true);
+  route('POST /v1/tts', ({ res }) => res.writeHead(200, { 'content-type': 'audio/wav' }).end('a'));
+  assert.equal((await client().tts.create({ text: 'a' })).replayed, false);
+  const before = stub.requests.length;
+  for (const bad of ['short', 'x'.repeat(129), 'has space 123', 'slash/12345', 'ünïcödé-key', 'new\nline-123', '', 12345678, null]) {
+    await assert.rejects(() => client().spell('a', { idempotencyKey: bad }), /idempotencyKey must be 8–128 characters/, String(bad));
+  }
+  assert.equal(stub.requests.length, before, 'a bad key is refused before anything is sent');
+  await client().dub.get('d', { idempotencyKey: mine }).catch(() => undefined);
+  assert.equal(keyOf(stub.requests.at(-1)), undefined, 'a read never carries a key, even when one is passed');
+});
+
+test('idempotency: 409 "in progress" is waited out; a wait that is too long ends in a clear error', async () => {
+  let n = 0;
+  route('POST /v1/grammar', ({ json }) => {
+    n++;
+    if (n === 1) return void setTimeout(() => json(200, ok({ result: 'slow first try' })), 600); // we give up on it
+    if (n <= 4) return json(409, { success: false, message: 'still running', errorCode: 'IDEMPOTENCY_IN_PROGRESS' }, { 'Retry-After': '0' });
+    json(200, ok({ result: 'the stored answer' }), { 'Idempotent-Replayed': 'true' });
+  });
+  // maxRetries 1: the three "in progress" answers do not count against it.
+  const out = await client({ maxRetries: 1 }).grammar('x', { timeoutMs: 200 });
+  assert.deepEqual([out.result, out.replayed, n], ['the stored answer', true, 5]);
+  assert.equal(new Set(last('POST /v1/grammar', 5).map(keyOf)).size, 1);
+
+  route('POST /v1/grammar', ({ json }) => json(409, { success: false, message: 'still running', errorCode: 'IDEMPOTENCY_IN_PROGRESS' }, { 'Retry-After': '5' }));
+  const t0 = Date.now();
+  const err = await client({ idempotencyMaxWaitMs: 1200 }).grammar('x', { idempotencyKey: 'my-own-key-1' }).catch((e) => e);
+  assert.ok(err instanceof IdempotencyError);
+  assert.deepEqual([err.status, err.code, err.retryAfter], [409, 'IDEMPOTENCY_IN_PROGRESS', 5]);
+  assert.match(err.message, /still running on the server.*ask again later with the same key/s);
+  assert.ok(Date.now() - t0 < 1000, 'a 5 s wait does not fit in 1.2 s: thrown at once');
+});
+
+test('idempotency: a reused key (422) and a lost audio answer (409 not replayable) are their own errors, never retried', async () => {
+  route('POST /v1/tts', ({ json }) => json(422, { success: false, message: 'This key was used for another request', errorCode: 'IDEMPOTENCY_KEY_REUSED' }));
+  let before = stub.count('POST /v1/tts');
+  const reused = await client().tts.create({ text: 'a', idempotencyKey: 'same-key-again' }).catch((e) => e);
+  assert.ok(reused instanceof IdempotencyError && reused instanceof VekolError && !(reused instanceof BadRequestError));
+  assert.deepEqual([reused.status, reused.code], [422, 'IDEMPOTENCY_KEY_REUSED']);
+  assert.equal(stub.count('POST /v1/tts') - before, 1);
+
+  // The usual way to meet "not replayable": the first attempt finished on the server (and was
+  // charged) but its audio never arrived; the automatic retry with the same key is told so.
+  let n = 0;
+  const keys = [];
+  route('POST /v1/tts', ({ req, json }) => {
+    keys.push(keyOf(req));
+    if (++n === 1) return req.socket.destroy();
+    json(409, { success: false, message: 'Already completed', errorCode: 'IDEMPOTENCY_NOT_REPLAYABLE' });
+  });
+  const lost = await client().tts.create({ text: 'a' }).catch((e) => e);
+  assert.ok(lost instanceof IdempotencyError);
+  assert.deepEqual([lost.status, lost.code, lost.retryAfter], [409, 'IDEMPOTENCY_NOT_REPLAYABLE', undefined]);
+  assert.match(lost.message, /first attempt.*completed.*was charged.*audio.*lost.*Nothing was charged now.*new request/s);
+  assert.deepEqual([n, keys[0] === keys[1]], [2, true], 'one retry with the same key, then no more');
+
+  n = 0;
+  route('POST /v1/tts/stream', ({ json }) => (++n === 1 ? json(504, { success: false, message: 'gateway timeout' }) : json(409, { success: false, message: 'x', errorCode: 'IDEMPOTENCY_NOT_REPLAYABLE' })));
+  const stream = await client().tts.stream({ text: 'a' }).catch((e) => e);
+  assert.ok(stream instanceof IdempotencyError && stream.code === 'IDEMPOTENCY_NOT_REPLAYABLE');
+  assert.equal(n, 2);
+
+  // A 409 / 422 that is not about idempotency stays a BadRequestError.
+  route('POST /v1/tts', ({ json }) => json(409, { success: false, message: 'conflict', errorCode: 'CONFLICT' }));
+  const plain = await client().tts.create({ text: 'a' }).catch((e) => e);
+  assert.ok(plain instanceof BadRequestError && !(plain instanceof IdempotencyError));
+});
+
+test('idempotency: streaming TTS is retried before its first byte, with the same key', async () => {
+  let n = 0;
+  route('POST /v1/tts/stream', ({ res, json }) => {
+    if (++n === 1) return json(502, { success: false, message: 'bad gateway' });
+    res.writeHead(200, { 'content-type': 'audio/mpeg', 'Idempotent-Replayed': 'true' }).end('audio');
+  });
+  const out = await client().tts.stream({ text: 'hello' });
+  assert.equal(await new Response(out.stream).text(), 'audio');
+  assert.equal(out.replayed, true);
+  assert.equal(new Set(last('POST /v1/tts/stream', 2).map(keyOf)).size, 1);
+});
+
+test('idempotency: an upload is retried with the very same bytes; a one-shot source is sent once', async () => {
+  const bodies = [];
+  const flaky = () => {
+    let n = 0;
+    return ({ body, json }) => {
+      bodies.push(body);
+      if (++n === 1) return json(502, { success: false, message: 'bad gateway' });
+      json(200, ok({ text: 'ok', durationMs: 1, id: 'j' }));
+    };
+  };
+  const wav = Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVEfmt '), Buffer.alloc(3000, 7)]);
+  route('POST /v1/stt', flaky());
+  assert.equal((await client().stt.transcribe(new Uint8Array(wav))).text, 'ok');
+  const strip = (b) => b.toString('latin1').replace(/-{2,}[\w-]*boundary[\w-]*/gi, '');
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies[0].includes(wav) && bodies[1].includes(wav), 'both attempts carry the whole file');
+  assert.equal(strip(bodies[0]).length, strip(bodies[1]).length);
+  assert.equal(new Set(last('POST /v1/stt', 2).map(keyOf)).size, 1);
+
+  // A source that says it cannot be read twice: one attempt, then the error goes to the caller.
+  let reads = 0;
+  const oneShot = () => ({ name: 'live.wav', size: wav.length, replayable: false, read: async (s, e) => (reads++, wav.subarray(s, e)) });
+  for (const [name, run] of [
+    ['POST /v1/stt', (c) => c.stt.transcribe(oneShot())],
+    ['POST /v1/ocr', (c) => c.ocr({ ...oneShot(), name: 'p.png' })],
+    ['POST /v1/subtitles', (c) => c.subtitles.create(oneShot())],
+    ['POST /v1/dub', (c) => c.dub.create(oneShot(), { target: 'ckb', rightsAccepted: true })],
+  ]) {
+    route(name, ({ json }) => json(502, { success: false, message: 'bad gateway' }));
+    const before = stub.count(name);
+    await assert.rejects(() => run(client()), ServerError, name);
+    assert.equal(stub.count(name) - before, 1, `${name}: sent once`);
+    assert.match(String(keyOf(stub.requests.at(-1))), /^[A-Za-z0-9_\-:.]{8,128}$/, 'it still carries a key');
+  }
+  assert.equal(reads, 4, 'each one-shot source was read exactly once');
+  // 429 and "warming" come before any work: those are still retried, from the bytes already read.
+  let n = 0;
+  route('POST /v1/stt', ({ json }) => (++n === 1 ? json(429, { success: false, message: 'slow' }, { 'Retry-After': '0' }) : json(200, ok({ text: 'after 429', durationMs: 1 }))));
+  assert.equal((await client().stt.transcribe(oneShot())).text, 'after 429');
+});
+
+test('idempotency: without secure randomness no key is made, and then a charged call is not retried', async () => {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+  try {
+    route('POST /v1/translate', ({ json }) => json(500, { success: false, message: 'x' }));
     const before = stub.count('POST /v1/translate');
     await assert.rejects(() => client().translate({ text: 'a', target: 'en' }), ServerError);
-    assert.equal(stub.count('POST /v1/translate') - before, 1, `one attempt for ${status}`);
+    assert.equal(stub.count('POST /v1/translate') - before, 1);
+    assert.equal(keyOf(stub.requests.at(-1)), undefined);
+    Object.defineProperty(globalThis, 'crypto', { value: { getRandomValues: (a) => a.fill(171) }, configurable: true });
+    await assert.rejects(() => client({ maxRetries: 0 }).translate({ text: 'a', target: 'en' }), ServerError);
+    assert.equal(keyOf(stub.requests.at(-1)), 'ab'.repeat(16), 'falls back to getRandomValues');
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', desc);
   }
-  // The server got the request and then the connection dropped: it may have been charged.
-  route('POST /v1/translate', ({ req }) => req.socket.destroy());
-  let before = stub.count('POST /v1/translate');
-  await assert.rejects(() => client().translate({ text: 'a', target: 'en' }), APIConnectionError);
-  assert.equal(stub.count('POST /v1/translate') - before, 1);
-  // Our own timeout: the server may still finish the work.
-  route('POST /v1/translate', ({ json }) => setTimeout(() => json(200, ok({ result: 'late' })), 400));
-  before = stub.count('POST /v1/translate');
-  const err = await client().translate({ text: 'a', target: 'en', timeoutMs: 100 }).catch((e) => e);
-  assert.ok(err instanceof APITimeoutError);
-  assert.equal(stub.count('POST /v1/translate') - before, 1);
 });
 
 test('retry: reads are retried after a 5xx, a dropped connection and a timeout', async () => {
@@ -319,7 +540,7 @@ test('file uploads: bytes, Blob, File and a path; field names and language', asy
   const wav = Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVEfmt '), Buffer.alloc(32)]);
   const c = client();
   const out = await c.stt.transcribe(new Uint8Array(wav), { language: 'ar' });
-  assert.deepEqual(out, { text: 'سڵاو', durationMs: 120, creditsCharged: 5, creditsBalance: 95 });
+  assert.deepEqual(out, { text: 'سڵاو', durationMs: 120, replayed: false, creditsCharged: 5, creditsBalance: 95 });
   assert.match(seen[0], /name="audio"; filename="audio"\r\nContent-Type: audio\/wav/);
   assert.match(seen[0], /name="language"\r\n\r\nar/);
   await c.stt.transcribe(new Blob([wav], { type: 'audio/x-wav' }), { filename: 'a.wav' });
@@ -350,7 +571,7 @@ test('voices: design a voice; the built-in list', async () => {
     json(201, ok({ id: 42, name: 'Narrator', type: 'design' }, 'Voice created'), { 'X-Vekol-Credits-Charged': '20', 'X-Vekol-Credits-Balance': '80' });
   });
   const voice = await client().voices.create({ name: 'Narrator', gender: 'female', pitch: 'low' });
-  assert.deepEqual(voice, { id: 42, name: 'Narrator', type: 'design', creditsCharged: 20, creditsBalance: 80 });
+  assert.deepEqual(voice, { id: 42, name: 'Narrator', type: 'design', replayed: false, creditsCharged: 20, creditsBalance: 80 });
   assert.equal(VOICES.length, 53);
   assert.equal(client().voices.list({ language: 'ckb' }).length, 13);
   assert.equal(new Set(VOICES.map((v) => v.id)).size, 53);

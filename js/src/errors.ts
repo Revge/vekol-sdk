@@ -37,6 +37,25 @@ export class MaxCreditsExceededError extends VekolError {
   }
 }
 
+/**
+ * A problem with an `Idempotency-Key`. `code` says which:
+ * - `IDEMPOTENCY_IN_PROGRESS` (409) — the first request with this key is still running;
+ * - `IDEMPOTENCY_KEY_REUSED` (422) — the key was already used for a different request;
+ * - `IDEMPOTENCY_NOT_REPLAYABLE` (409) — this exact request already ran and was charged, but
+ *   its answer (audio, or a very large result) is not kept and cannot be sent again. Nothing
+ *   was charged now. Send a new request (a new key) to get the answer.
+ */
+export class IdempotencyError extends VekolError {
+  readonly retryAfter: number | undefined;
+  constructor(
+    message: string,
+    init: { status?: number; code?: string; retryAfter?: number; cause?: unknown } = {},
+  ) {
+    super(message, init);
+    this.retryAfter = init.retryAfter;
+  }
+}
+
 /** 429 — too many requests. `retryAfter` is in seconds when the server said so. */
 export class RateLimitError extends VekolError {
   readonly retryAfter: number | undefined;

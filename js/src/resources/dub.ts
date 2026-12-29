@@ -91,7 +91,7 @@ export class Dub {
         'Set rightsAccepted: true to confirm you hold the rights to the content and the voices in it',
       );
     }
-    const { form, source } = await sendMedia(this.client, '/v1/dub', file, opts, {
+    const { form, source, replayable } = await sendMedia(this.client, '/v1/dub', file, opts, {
       target: opts.target,
       source: opts.source,
       voice: opts.voice,
@@ -103,7 +103,9 @@ export class Dub {
         path: '/v1/dub',
         body: form,
         safeToRepeat: false,
-        paid: true,
+        keyed: true,
+        replayable,
+      paid: true,
         defaultTimeoutMs: 10 * 60_000,
         options: pickOptions(opts),
       });
@@ -153,18 +155,19 @@ export class Dub {
     id: string,
     edits: Array<{ id: number; text: string }>,
     opts: RequestOptions = {},
-  ): Promise<DubJob> {
+  ): Promise<DubJob & { replayed: boolean }> {
     if (!Array.isArray(edits) || !edits.length) {
       throw new VekolError('"edits" must be a non-empty list of { id, text }');
     }
-    const { data } = await this.client._json<DubJob>({
+    const { data, credits } = await this.client._json<DubJob>({
       method: 'PUT',
       path: `/v1/dub/${seg(id)}/lines`,
       json: { edits: edits.map((e) => ({ id: e.id, text: e.text })) },
       safeToRepeat: false, // each accepted edit uses up one of the dub's revisions
+      keyed: true,
       options: pickOptions(opts),
     });
-    return data;
+    return { ...data, replayed: credits.replayed };
   }
 
   async delete(id: string, opts: RequestOptions = {}): Promise<void> {

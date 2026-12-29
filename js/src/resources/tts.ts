@@ -62,6 +62,7 @@ export class Tts {
       json: body(params),
       accept: 'audio/wav, application/json',
       safeToRepeat: false,
+      keyed: true,
       paid: true,
       options: pickOptions(params),
     });
@@ -87,6 +88,7 @@ export class Tts {
       json: body(params),
       accept: 'audio/*, application/json',
       safeToRepeat: false,
+      keyed: true,
       paid: true,
       stream: true,
       options: pickOptions(params),
@@ -131,6 +133,7 @@ export class Voices {
       path: '/v1/voices',
       json: { name, gender, age, pitch, accent },
       safeToRepeat: false,
+      keyed: true,
       paid: true,
       options: pickOptions(params),
     });

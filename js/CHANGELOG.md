@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+- Every call that spends credits (and `dub.updateLines`) sends an `Idempotency-Key`: a fresh
+  random key per call, the same on each retry. Pass your own with `idempotencyKey`.
+- **Retry rule changed:** with the key in place, timeouts, dropped connections and 5xx on paid
+  calls are now retried automatically (within `maxRetries`). 409 `IDEMPOTENCY_IN_PROGRESS` is
+  waited out for up to `idempotencyMaxWaitMs` (default 60 s).
+- New `IdempotencyError` (`.code`: `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_NOT_REPLAYABLE`,
+  `IDEMPOTENCY_KEY_REUSED`).
+- Results carry `replayed: boolean` (true when the server answered from an earlier request).
+- `UploadSource.replayable: false` marks a file that cannot be read twice; its request is not
+  retried.
+
 ## 0.1.0
 
 First release.

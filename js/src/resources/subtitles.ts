@@ -78,7 +78,7 @@ export class Subtitles {
    */
   async create(file: FileInput, opts: SubtitleCreateOptions = {}): Promise<SubtitleJob & Credits> {
     const translate = Array.isArray(opts.translate) ? opts.translate.join(',') : opts.translate;
-    const { form, source } = await sendMedia(this.client, '/v1/subtitles', file, opts, {
+    const { form, source, replayable } = await sendMedia(this.client, '/v1/subtitles', file, opts, {
       language: opts.language,
       translate: translate || undefined,
       speakers: opts.speakers ? 'true' : undefined,
@@ -89,7 +89,9 @@ export class Subtitles {
         path: '/v1/subtitles',
         body: form,
         safeToRepeat: false,
-        paid: true,
+        keyed: true,
+        replayable,
+      paid: true,
         defaultTimeoutMs: 10 * 60_000,
         options: pickOptions(opts),
       });
@@ -152,6 +154,7 @@ export class Subtitles {
       path: `/v1/subtitles/${seg(id)}/translate`,
       json: { language },
       safeToRepeat: false,
+      keyed: true,
       paid: true,
       options: pickOptions(opts),
     });

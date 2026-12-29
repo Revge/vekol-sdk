@@ -59,6 +59,8 @@ export class Stt {
           return form;
         },
         safeToRepeat,
+        keyed: !safeToRepeat,
+        replayable: source.replayable !== false,
         paid: !safeToRepeat,
         options: pickOptions(opts),
       });

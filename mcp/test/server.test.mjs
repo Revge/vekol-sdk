@@ -367,6 +367,52 @@ test('a 5xx, a timeout or a dropped connection on a paid call books the estimate
   }
 });
 
+test('a paid call that fails once is repeated under the same idempotency key; separate tool calls get separate keys', async () => {
+  const c = await connect();
+  const keys = [];
+  let n = 0;
+  stub.routes['POST /v1/translate'] = ({ req, json }) => {
+    keys.push(req.headers['idempotency-key']);
+    if (++n === 1) return json(502, { success: false, message: 'bad gateway' });
+    json(200, ok({ result: 'ok' }), { ...credit(1, 5), 'Idempotent-Replayed': n === 2 ? 'true' : 'false' });
+  };
+  try {
+    const first = await call('vekol_translate', { text: 'a', target: 'en' }, c);
+    assert.equal(first.isError, false, first.text);
+    assert.equal(first.data.credits.sessionSpent, 1, 'charged once');
+    const second = await call('vekol_translate', { text: 'a', target: 'en' }, c); // the same arguments again = a new call
+    assert.equal(second.isError, false);
+    assert.equal(keys.length, 3);
+    for (const k of keys) assert.match(String(k), /^[A-Za-z0-9_\-:.]{8,128}$/);
+    assert.equal(keys[0], keys[1], 'the retry carried the first attempt\'s key');
+    assert.notEqual(keys[2], keys[0], 'a new tool call is a new key');
+
+    // Still failing after the one retry: charge unknown, estimate booked, warning kept.
+    stub.routes['POST /v1/translate'] = ({ req, json }) => (keys.push(req.headers['idempotency-key']), json(503, { success: false, message: 'down' }));
+    const failed = await call('vekol_translate', { text: 'a', target: 'en' }, c);
+    assert.match(failed.text, /ServerError: down.*not known whether this call was charged.*Do NOT simply run it again/s);
+    assert.equal(keys.length, 5);
+    assert.equal(keys[3], keys[4]);
+    // "Still running" after a lost first attempt is unknown too — not a free 4xx.
+    stub.routes['POST /v1/spell'] = ({ json }) => json(409, { success: false, message: 'still running', errorCode: 'IDEMPOTENCY_IN_PROGRESS' }, { 'Retry-After': '90' }); // longer than the SDK will wait: reported at once
+    const running = await call('vekol_check_spelling', { text: 'a' }, c);
+    assert.match(running.text, /IdempotencyError.*still running.*1 credits were counted against this session/s);
+    // The audio of a finished, charged first attempt cannot be sent again.
+    let tries = 0;
+    stub.routes['POST /v1/tts/stream'] = ({ req, json }) => (++tries === 1 ? req.socket.destroy() : json(409, { success: false, message: 'x', errorCode: 'IDEMPOTENCY_NOT_REPLAYABLE' }));
+    const lost = await call('vekol_text_to_speech', { text: 'a' }, c);
+    assert.match(lost.text, /IdempotencyError: The first attempt of this call completed on the server and was charged.*1 credits were counted against this session for the lost attempt.*new, separately charged request/s);
+    assert.doesNotMatch(lost.text, /not known whether/);
+    assert.equal(tries, 2);
+    stub.routes['POST /v1/spell'] = ({ json }) => json(422, { success: false, message: 'key reused', errorCode: 'IDEMPOTENCY_KEY_REUSED' });
+    assert.doesNotMatch((await call('vekol_check_spelling', { text: 'a' }, c)).text, /counted against this session/);
+  } finally {
+    await c.close();
+    stub.routes['POST /v1/translate'] = ({ req, json }) => json(200, ok({ result: `سڵاو (auth was ${req.headers.authorization})` }), credit(1, 993));
+    stub.routes['POST /v1/spell'] = ({ json }) => json(200, ok({ result: 'ڕاست' }), credit(1, 992));
+  }
+});
+
 test('downloads never leave the API host, whatever link the server answers with', async () => {
   const elsewhere = await startStub({ 'GET /loot': ({ res }) => res.end('x') });
   try {

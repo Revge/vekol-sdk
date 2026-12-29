@@ -176,6 +176,7 @@ Everything thrown is a `VekolError` with `status` and `code` where they exist.
 | `InsufficientCreditsError` | 402 — not enough credits |
 | `MaxCreditsExceededError` | 402 `MAX_CREDITS_EXCEEDED` — the call would cost more than your `maxCredits`; nothing was charged; `.credits` is the price |
 | `RateLimitError` | 429 — `retryAfter` in seconds |
+| `IdempotencyError` | 409 / 422 about an idempotency key — `.code` is `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_NOT_REPLAYABLE` or `IDEMPOTENCY_KEY_REUSED` |
 | `EngineWarmingError` | 503 `{warming:true}` — an engine is starting (about 2 minutes) |
 | `BadRequestError` | 400 / 413 / 422 — the request is wrong or too large |
 | `NotFoundError` | 404 |
@@ -187,7 +188,7 @@ Everything thrown is a `VekolError` with `status` and `code` where they exist.
 ## Timeouts, cancelling, retries
 
 Every method takes `timeoutMs` (one attempt; default 120 s, 10 minutes for uploads), `signal`
-(an `AbortSignal`) and `maxRetries` (default 2). Client-wide: `new Vekol({ timeoutMs, maxRetries,
+(an `AbortSignal`), `maxRetries` (default 2) and `idempotencyKey`. Client-wide: `new Vekol({ timeoutMs, maxRetries,
 warmingMaxWaitMs })`.
 
 **A spending limit per call.** Every call that costs credits takes `maxCredits` (a whole number
@@ -203,21 +204,44 @@ try {
 }
 ```
 
-**The retry rule.** The SDK retries by itself, with exponential backoff and jitter, only when
-doing so cannot charge you twice:
+**The retry rule.** The SDK retries by itself, with exponential backoff and jitter, and a retry
+can never charge you twice. Every call that costs credits (and `dub.updateLines`) carries an
+`Idempotency-Key`: a fresh random key for each call you make, and the same key on every retry of
+that call. The server answers a repeated key from the first request — no second job, no second
+charge — and the result then has `replayed: true`.
 
-| what happened | calls that spend credits or start a job | reads, deletes, upload pieces, free calls |
+| what happened | calls that spend credits | reads, deletes, upload pieces, free calls |
 |---|---|---|
 | 429 rate limit | retried (waits `Retry-After`; if that is over 60 s the error is thrown at once) | retried |
 | 503 engine warming | retried, for up to `warmingMaxWaitMs` (default 3 minutes) | retried |
-| request never left this machine (DNS failure, connection refused, connect timeout) | retried | retried |
-| connection dropped, our timeout, any other 5xx | **not retried** | retried |
+| connection dropped, our timeout, any other 5xx | retried with the same key, up to `maxRetries` | retried |
+| 409 `IDEMPOTENCY_IN_PROGRESS` (the first attempt is still running) | asked again after `Retry-After`, for up to `idempotencyMaxWaitMs` (default 60 s), then `IdempotencyError` | — |
+| 409 `IDEMPOTENCY_NOT_REPLAYABLE`, 422 `IDEMPOTENCY_KEY_REUSED` | never — `IdempotencyError` | — |
 | 400, 401, 402 (also over `maxCredits`), 403, 404, 413, a redirect | never | never |
 
-The rate limiter and the engine check answer before any work is done, so those are safe to send
-again. After a dropped connection, a timeout or a 5xx the server may already have accepted a
-charged call, so the SDK hands the error to you instead of risking a second charge or a second
-job: look (`list()`, your balance) and decide. The API refunds failed work on its side.
+Things to know:
+
+- **Audio is not kept by the server.** If the first attempt of `tts.create` / `tts.stream`
+  finished on the server but its answer was lost on the way (a dropped connection, a timeout),
+  the retry is answered with `IDEMPOTENCY_NOT_REPLAYABLE`: the SDK throws an `IdempotencyError`
+  saying that the first attempt completed and was charged but its audio is gone. Nothing is
+  charged for the retry; call the method again (a new key) to get the audio. JSON answers —
+  everything else — are stored and replayed.
+- **A stream is only retried before its first byte.** Once `tts.stream()` has returned, a break
+  in the stream goes to you (`APIConnectionError`); it is never restarted behind your back.
+- **Uploads are retried with the same bytes.** The file is read once and that copy is sent
+  again. If you pass an `UploadSource` with `replayable: false`, its request is sent once and
+  not retried after a failure.
+- **Your own key.** Pass `idempotencyKey` (8–128 characters of `A-Z a-z 0-9 _ - : .`) to make
+  a call repeatable across processes or restarts — for example an order id. Keys are remembered
+  for 24 hours. Never reuse a key for a different request or a different file: for uploads the
+  server can only compare size and type. Reusing one for different content gives
+  `IDEMPOTENCY_KEY_REUSED`.
+- **Old servers.** A server that does not know `Idempotency-Key` ignores it, and there a
+  retried call could be charged twice. `api.vekol.krd` supports it; if you point `baseURL` at
+  something older, set `maxRetries: 0`.
+- If a runtime has no secure random source, no key can be made and paid calls are then not
+  retried after a timeout, drop or 5xx.
 
 ## Security
 

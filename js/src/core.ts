@@ -4,6 +4,7 @@ import {
   AuthenticationError,
   BadRequestError,
   EngineWarmingError,
+  IdempotencyError,
   InsufficientCreditsError,
   MaxCreditsExceededError,
   NotFoundError,
@@ -13,7 +14,7 @@ import {
   VekolError,
 } from './errors.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 export const DEFAULT_BASE_URL = 'https://api.vekol.krd';
 
 const MAX_ERROR_BODY = 64 * 1024;
@@ -59,6 +60,11 @@ export interface VekolOptions {
    */
   warmingMaxWaitMs?: number;
   /**
+   * How long to keep asking, in total, while the server says the first request with the same
+   * idempotency key is still running (409 `IDEMPOTENCY_IN_PROGRESS`). Default 60 000.
+   */
+  idempotencyMaxWaitMs?: number;
+  /**
    * Extra host names a job's result file may be downloaded from. By default only the API's
    * own host is accepted, so a link in a server answer can never send the SDK elsewhere.
    */
@@ -91,16 +97,29 @@ export interface RequestOptions {
    * call fails with `MaxCreditsExceededError`. Only calls that cost credits send it.
    */
   maxCredits?: number;
+  /**
+   * Your own idempotency key for this call (8–128 characters of `A-Z a-z 0-9 _ - : .`).
+   * By default the SDK makes a fresh random key for every call that costs credits and sends
+   * the same key with each retry of it, so a retry can never charge twice. Pass your own to
+   * make a call safe to repeat across processes or restarts — and never reuse a key for a
+   * different request or a different file.
+   */
+  idempotencyKey?: string;
 }
 
 /** The per-call settings out of a larger options object. @internal */
 export function pickOptions(options: RequestOptions | undefined): RequestOptions {
-  const { timeoutMs, signal, maxRetries, maxCredits } = options ?? {};
-  return { timeoutMs, signal, maxRetries, maxCredits };
+  const { timeoutMs, signal, maxRetries, maxCredits, idempotencyKey } = options ?? {};
+  return { timeoutMs, signal, maxRetries, maxCredits, idempotencyKey };
 }
 
 /** What a call cost and what is left — from the `X-Vekol-Credits-*` headers. */
 export interface Credits {
+  /**
+   * True when the server recognised the idempotency key and answered from the first request
+   * (`Idempotent-Replayed: true`): nothing was done or charged a second time.
+   */
+  replayed: boolean;
   /** Credits billed for this request (`null` when the server sent no header). */
   creditsCharged: number | null;
   /** Credits left after it. */
@@ -125,6 +144,16 @@ export interface CallSpec {
    * (reads, deletes, upload pieces, free calls). False for every call that spends credits.
    */
   safeToRepeat: boolean;
+  /**
+   * A call that spends credits or changes something: it carries an `Idempotency-Key`, the
+   * same one on every attempt, which is what makes retrying it safe.
+   */
+  keyed?: boolean;
+  /**
+   * False when the body cannot be sent a second time with the very same bytes (a one-shot
+   * source). Such a request is sent once and never retried.
+   */
+  replayable?: boolean;
   /** This call costs credits: it carries `X-Vekol-Max-Credits` when `maxCredits` is set. */
   paid?: boolean;
   /** Hand back the body as a stream instead of reading it. */
@@ -180,6 +209,7 @@ export function creditsFrom(headers: Headers): Credits {
     return Number.isFinite(n) ? n : null;
   };
   return {
+    replayed: headers.get('idempotent-replayed')?.trim().toLowerCase() === 'true',
     creditsCharged: num('x-vekol-credits-charged'),
     creditsBalance: num('x-vekol-credits-balance'),
   };
@@ -234,6 +264,22 @@ function causeText(err: unknown): string {
 }
 
 const warmingRetryAfter = new WeakMap<VekolError, number>();
+const KEY_SHAPE = /^[A-Za-z0-9_\-:.]{8,128}$/;
+
+/** A fresh random idempotency key, or `undefined` where the runtime has no secure randomness. */
+function randomKey(): string | undefined {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: <T extends Uint8Array>(a: T) => T } }).crypto;
+  try {
+    if (typeof c?.randomUUID === 'function') return c.randomUUID();
+    if (typeof c?.getRandomValues === 'function') {
+      return [...c.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // fall through: no key, and then no automatic retry either
+  }
+  return undefined;
+}
+
 const sentHint = new WeakMap<VekolError, 'never-sent' | 'redirect'>();
 
 /**
@@ -253,6 +299,7 @@ export class APIClient {
   readonly timeoutMs: number;
   readonly maxRetries: number;
   readonly warmingMaxWaitMs: number;
+  readonly idempotencyMaxWaitMs: number;
 
   constructor(options: VekolOptions = {}) {
     if (options === null || typeof options !== 'object') {
@@ -310,6 +357,7 @@ export class APIClient {
     this.timeoutMs = positive(options.timeoutMs, 120_000, 'timeoutMs');
     this.maxRetries = Math.floor(positive(options.maxRetries, 2, 'maxRetries', true));
     this.warmingMaxWaitMs = positive(options.warmingMaxWaitMs, 180_000, 'warmingMaxWaitMs', true);
+    this.idempotencyMaxWaitMs = positive(options.idempotencyMaxWaitMs, 60_000, 'idempotencyMaxWaitMs', true);
   }
 
   /** The key, masked: `vk_live_…abcd`. */
@@ -427,18 +475,45 @@ export class APIClient {
     if (opts.maxCredits !== undefined && (!Number.isSafeInteger(opts.maxCredits) || opts.maxCredits < 1)) {
       throw new VekolError('maxCredits must be a whole number above 0');
     }
+    // One key per logical call, made here — outside the loop — so every attempt carries it.
+    let key: string | undefined;
+    if (spec.keyed) {
+      if (opts.idempotencyKey !== undefined) {
+        if (typeof opts.idempotencyKey !== 'string' || !KEY_SHAPE.test(opts.idempotencyKey)) {
+          throw new VekolError('idempotencyKey must be 8–128 characters of A-Z a-z 0-9 _ - : .');
+        }
+        key = opts.idempotencyKey;
+      } else {
+        key = randomKey();
+      }
+    }
+    // Sending it again is safe when the call changes nothing, or when it carries a key AND
+    // the second send would be byte for byte the same request.
+    const repeatable = spec.safeToRepeat || (key !== undefined && spec.replayable !== false);
     const warmingDeadline = Date.now() + this.warmingMaxWaitMs;
+    const inProgressDeadline = Date.now() + this.idempotencyMaxWaitMs;
     let retries = 0;
     let warmingWaits = 0;
 
     for (;;) {
       if (opts.signal?.aborted) throw opts.signal.reason;
       try {
-        return await this.#attempt(target, spec, timeoutMs, opts.signal);
+        return await this.#attempt(target, spec, timeoutMs, opts.signal, key);
       } catch (err) {
         if (!(err instanceof VekolError)) throw err; // the caller's own abort
         let waitMs: number;
-        if (err instanceof EngineWarmingError) {
+        if (err instanceof IdempotencyError && err.code === 'IDEMPOTENCY_IN_PROGRESS') {
+          // An earlier attempt with this key is still being worked on. Ask again until it is
+          // done (the answer is then the stored one); bounded by time, not by maxRetries.
+          waitMs = Math.max(250, (err.retryAfter ?? 5) * 1000);
+          if (!repeatable || Date.now() + waitMs > inProgressDeadline) {
+            throw new IdempotencyError(
+              'The first request with this idempotency key is still running on the server. ' +
+                'Nothing was done twice; ask again later with the same key to get its answer.',
+              { status: err.status, code: err.code, retryAfter: err.retryAfter, cause: err },
+            );
+          }
+        } else if (err instanceof EngineWarmingError) {
           // Answered before anything was charged or started, so it is always safe to ask
           // again; bounded by time, not by maxRetries.
           waitMs = Math.min(15_000, 5000 * 1.5 ** warmingWaits++);
@@ -446,7 +521,7 @@ export class APIClient {
           if (asked !== undefined) waitMs = Math.min(30_000, asked * 1000);
           if (Date.now() + waitMs > warmingDeadline) throw err;
         } else {
-          if (retries >= maxRetries || !this.#mayRetry(err, spec)) throw err;
+          if (retries >= maxRetries || !this.#mayRetry(err, repeatable)) throw err;
           waitMs = backoffMs(retries);
           if (err instanceof RateLimitError && err.retryAfter !== undefined) {
             if (err.retryAfter > MAX_RETRY_AFTER_S) throw err;
@@ -461,24 +536,40 @@ export class APIClient {
 
   /**
    * THE RETRY RULE.
+   * A request is "repeatable" when sending it twice cannot do anything twice:
+   *  (a) it changes nothing or is free (reads, deletes, upload pieces, token, previews), or
+   *  (b) it carries an `Idempotency-Key` — every call that spends credits does, one fresh key
+   *      per logical call, the same on each attempt — AND its body can be sent again byte
+   *      for byte. The server then answers a repeat from the first request: no second job,
+   *      no second charge. (An answer the server does not keep — audio — cannot be sent
+   *      again: the repeat then gets 409 `IDEMPOTENCY_NOT_REPLAYABLE`, still without a
+   *      second charge, and the caller is told to ask anew.)
+   *
    * - 429: always retried — the rate limiter answers before any work or charge.
    * - 503 `{warming:true}`: retried (handled in `_call`) — the engine check also comes first.
    * - The request provably never left this machine (DNS failure, connection refused, connect
    *   timeout): always retried.
-   * - Everything else — a reset or dropped connection, our own timeout, any other 5xx —
-   *   is retried ONLY for calls marked `safeToRepeat` (reads, deletes, upload pieces, free
-   *   calls). A call that spends credits or starts a job may already have been accepted by
-   *   the server, so sending it again could charge twice or start a second job: the error
-   *   goes to the caller, who can look (`list()`, the balance) before deciding.
-   * - 400 / 401 / 402 / 403 / 404 / 413 and refused redirects: never.
+   * - A reset or dropped connection, our own timeout, any other 5xx: retried when the request
+   *   is repeatable. Not repeatable — and so handed to the caller after one attempt — are
+   *   only a keyed call whose upload source says it cannot be read twice, and a keyed call on
+   *   a runtime without secure randomness (no key could be made).
+   * - 409 `IDEMPOTENCY_IN_PROGRESS`: the earlier attempt is still running; asked again after
+   *   `Retry-After`, for up to `idempotencyMaxWaitMs` (handled in `_call`).
+   * - 422 `IDEMPOTENCY_KEY_REUSED`, 409 `IDEMPOTENCY_NOT_REPLAYABLE`, 400 / 401 / 402 /
+   *   403 / 404 / 413 and refused redirects: never.
+   * - A streamed answer (tts.stream) is only ever retried before its first byte: once the
+   *   stream has been handed to the caller, a break goes to the caller.
+   *
+   * Note: a server that does not know `Idempotency-Key` ignores it; against such a server a
+   * retried charged call could be charged twice. Set `maxRetries: 0` if you must talk to one.
    */
-  #mayRetry(err: VekolError, spec: CallSpec): boolean {
+  #mayRetry(err: VekolError, repeatable: boolean): boolean {
     if (err instanceof RateLimitError) return true;
     const hint = sentHint.get(err);
     if (hint === 'redirect') return false;
-    if (err instanceof APITimeoutError) return spec.safeToRepeat;
-    if (err instanceof APIConnectionError) return spec.safeToRepeat || hint === 'never-sent';
-    if (err instanceof ServerError) return spec.safeToRepeat;
+    if (err instanceof APITimeoutError) return repeatable;
+    if (err instanceof APIConnectionError) return repeatable || hint === 'never-sent';
+    if (err instanceof ServerError) return repeatable;
     return false;
   }
 
@@ -487,6 +578,7 @@ export class APIClient {
     spec: CallSpec,
     timeoutMs: number,
     signal: AbortSignal | undefined,
+    idempotencyKey: string | undefined,
   ): Promise<RawResponse> {
     const headers: Record<string, string> = { Accept: spec.accept ?? 'application/json' };
     if (!isBrowser()) headers['User-Agent'] = `vekol-js/${VERSION}`;
@@ -498,6 +590,7 @@ export class APIClient {
       }
       headers['Authorization'] = `Bearer ${this.#apiKey}`;
     }
+    if (idempotencyKey !== undefined && target.auth) headers['Idempotency-Key'] = idempotencyKey;
     if (spec.paid && spec.options?.maxCredits !== undefined) {
       headers['X-Vekol-Max-Credits'] = String(spec.options.maxCredits);
     }
@@ -591,6 +684,20 @@ export class APIClient {
         return new PermissionDeniedError(message, init);
       case 404:
         return new NotFoundError(message, init);
+      case 409:
+      case 422:
+        if (code === 'IDEMPOTENCY_NOT_REPLAYABLE') {
+          return new IdempotencyError(
+            'The first attempt of this call completed on the server and was charged, but its answer ' +
+              '(audio, or a very large result) was lost with the connection and is not kept, so it cannot ' +
+              'be sent again. Nothing was charged now. Send a new request (a new idempotency key) to get it.',
+            init,
+          );
+        }
+        if (code?.startsWith('IDEMPOTENCY_')) {
+          return new IdempotencyError(message, { ...init, retryAfter: retryAfterSeconds(res.headers) });
+        }
+        return new BadRequestError(message, init);
       case 429:
         return new RateLimitError(message, { ...init, retryAfter: retryAfterSeconds(res.headers) });
       default:

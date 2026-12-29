@@ -41,7 +41,7 @@ export async function sendMedia(
   input: FileInput,
   opts: MediaUploadOptions,
   fields: Record<string, string | undefined>,
-): Promise<{ form: () => FormData; source: UploadSource }> {
+): Promise<{ form: () => FormData; source: UploadSource; replayable: boolean }> {
   const source = await openSource(input, opts, 'media');
   try {
     if (!extensionOf(source.name)) {
@@ -59,6 +59,7 @@ export async function sendMedia(
       const blob = await sourceToBlob(source);
       return {
         source,
+        replayable: source.replayable !== false,
         form: () => {
           const form = fill(new FormData());
           form.append('file', blob, source.name);
@@ -109,6 +110,7 @@ export async function sendMedia(
     }
     return {
       source,
+      replayable: true, // the create request only names the upload
       form: () => {
         const form = fill(new FormData());
         form.append('uploadId', uploadId);

@@ -1,6 +1,6 @@
 {
   "name": "vekol-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server for the Vekol API — gives AI assistants Kurdish text-to-speech, speech-to-text, translation, spelling, grammar, OCR, subtitles and dubbing, with file-access and spending guards.",
   "keywords": [
     "mcp",

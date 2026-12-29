@@ -31,7 +31,8 @@ async function textCall(
     path,
     json,
     safeToRepeat: false,
-    paid: true,
+    keyed: true,
+      paid: true,
     options: pickOptions(opts),
   });
   return { result: typeof data?.result === 'string' ? data.result : '', ...credits };
@@ -81,6 +82,8 @@ export async function ocr(
         return form;
       },
       safeToRepeat: false,
+      keyed: true,
+      replayable: source.replayable !== false,
       paid: true,
       options: pickOptions(opts),
     });

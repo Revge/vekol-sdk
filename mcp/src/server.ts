@@ -16,6 +16,7 @@ import {
 import { probeSeconds } from './media.js';
 import {
   EngineWarmingError,
+  IdempotencyError,
   InsufficientCreditsError,
   MaxCreditsExceededError,
   NotFoundError,
@@ -27,7 +28,7 @@ import {
   maskKey,
 } from './sdk.js';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.2.0';
 
 /** Text longer than this is saved to a file instead of being returned inline. */
 const INLINE_CHARS = 20_000;
@@ -57,8 +58,11 @@ export interface ServerDeps {
 
 export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
   // No waiting inside a tool call: an engine that is warming up is reported at once (the
-  // assistant can ask again), and a failed read is tried once more at most. No downloadHosts:
-  // result files are fetched from the API's own host only.
+  // assistant can ask again), and a failed request is tried once more at most. The SDK gives
+  // every paid call an idempotency key and repeats it under that same key, so the one retry
+  // cannot charge twice. When the assistant calls a tool AGAIN after a failure, that is a new
+  // call with a new key — nothing here can tell the two apart — hence the "charge unknown"
+  // warning further down stays. No downloadHosts: result files come from the API's own host only.
   const vekol = new Vekol({ apiKey: config.apiKey, baseURL: config.baseURL, warmingMaxWaitMs: 0, maxRetries: 1 });
   const guard = new SpendGuard(config.maxCreditsPerCall, config.maxCreditsPerSession);
   const session = new Session(config.maxOutputBytes);
@@ -100,7 +104,9 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       message = 'Unexpected error inside the Vekol MCP server (details are in its log).';
       log(`${tool} failed: ${(err as Error)?.name ?? 'Error'}: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
     }
-    if (booked !== undefined) {
+    if (booked !== undefined && err instanceof IdempotencyError && err.code === 'IDEMPOTENCY_NOT_REPLAYABLE') {
+      message += ` — ${booked} credits were counted against this session for the lost attempt. Running the tool again makes a new, separately charged request; tell the user before doing so.`;
+    } else if (booked !== undefined) {
       message +=
         ` — IMPORTANT: it is not known whether this call was charged (the server may have done the work). ${booked} credits ` +
         'were counted against this session to be safe. Do NOT simply run it again: that could pay twice. Check the status ' +
@@ -146,6 +152,9 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
    */
   function chargeAfterFailure(err: unknown): 0 | null {
     if (err instanceof GuardError || err instanceof EngineWarmingError) return 0;
+    // "Still running": an earlier attempt reached the server and is being worked on.
+    // "Not replayable": an earlier attempt completed and WAS charged; its answer is gone.
+    if (err instanceof IdempotencyError && (err.code === 'IDEMPOTENCY_IN_PROGRESS' || err.code === 'IDEMPOTENCY_NOT_REPLAYABLE')) return null;
     if (err instanceof VekolError && err.status !== undefined && err.status >= 400 && err.status < 500) return 0;
     return null;
   }

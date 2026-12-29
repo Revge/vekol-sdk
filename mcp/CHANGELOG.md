@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Paid calls carry an idempotency key and are repeated once under it after a server error,
+  timeout or dropped connection; the repeat cannot be charged twice.
+- A call that still fails that way, is still running on the server, or whose audio was lost
+  after being charged, counts its estimate against the session budget and says so.
+
 ## 0.1.0
 
 First release: 14 tools (text-to-speech, voices, speech-to-text, translate, spelling, grammar,

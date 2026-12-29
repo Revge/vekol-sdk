@@ -144,9 +144,11 @@ and the tool reports what it would have cost and which variable raises the limit
 older API server that does not know that header, a job that comes back costing more than its
 limit is deleted again where the server allows it, and the assistant is told either way.
 
-The session budget counts what the API really charged. When a paid call ends without a clear
-answer (a server error, a timeout, a dropped connection) the estimate is counted anyway, since
-the work may have been done, and the assistant is told not to simply repeat the call. An
+The session budget counts what the API really charged. A paid call that fails once (a server
+error, a timeout, a dropped connection) is repeated one time under the same idempotency key, so
+the repeat cannot be charged twice. If it still ends without a clear answer the estimate is
+counted anyway, since the work may have been done, and the assistant is told not to simply
+repeat the call — a tool called again is a new request with a new key. An
 assistant cannot change any limit; only you can, in the environment. Your organization's prices
 may differ from the public ones.
 

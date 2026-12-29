@@ -173,7 +173,7 @@ test('wait(): success, failure and timeout', async () => {
   assert.equal(aborted.name, 'AbortError');
 });
 
-test('dub: lines, updateLines (never sent twice), delete', async () => {
+test('dub: lines, updateLines (retried only under one key), delete', async () => {
   route('GET /v1/dub/d1/lines', ({ json }) => json(200, ok({ editable: true, revisionsLeft: 9, lines: [{ id: 1, start: 0, end: 2, speaker: 'S1', source: 'Hello', text: 'سڵاو' }] })));
   route('PUT /v1/dub/d1/lines', ({ body, json }) => {
     assert.deepEqual(JSON.parse(body), { edits: [{ id: 1, text: 'سڵاو هاوڕێ' }] });
@@ -184,7 +184,9 @@ test('dub: lines, updateLines (never sent twice), delete', async () => {
   assert.equal((await c.dub.lines('d1')).lines[0].text, 'سڵاو');
   const before = stub.count('PUT /v1/dub/d1/lines');
   await assert.rejects(() => c.dub.updateLines('d1', [{ id: 1, text: 'سڵاو هاوڕێ', extra: 'dropped' }]));
-  assert.equal(stub.count('PUT /v1/dub/d1/lines') - before, 1);
+  const sent = stub.requests.filter((r) => r.method === 'PUT').slice(before);
+  assert.equal(sent.length, 3);
+  assert.equal(new Set(sent.map((r) => r.headers['idempotency-key'])).size, 1, 'an edit uses a revision: every retry is the same key');
   await assert.rejects(() => c.dub.updateLines('d1', []), VekolError);
   await c.dub.delete('d1');
 });

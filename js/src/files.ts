@@ -13,6 +13,11 @@ export interface UploadSource {
   type?: string;
   /** Bytes `start` (inclusive) to `end` (exclusive). */
   read(start: number, end: number): Promise<Uint8Array | Blob>;
+  /**
+   * Set to `false` when `read` cannot return the same bytes a second time (for example it
+   * drains a stream). The request that carries this file is then sent once and never retried.
+   */
+  replayable?: boolean;
   /** Called once when the SDK is done with the file. */
   close?(): Promise<void> | void;
 }
@@ -179,6 +184,7 @@ export async function openSource(
       size: input.size,
       type: options.contentType ?? input.type ?? MIME_BY_EXT[extensionOf(name)],
       read: (start, end) => input.read(start, end),
+      replayable: input.replayable,
       close: input.close ? () => input.close?.() : undefined,
     };
   }

@@ -29,6 +29,8 @@ new one — do not wait for our answer.
   is passed. For live speech-to-text in a browser, use a one-time token made by your server.
 - Messages from the live speech-to-text server are parsed as data only: each must be a JSON
   object with a known `type` and fields of the right kinds, or it is dropped.
+- Every call that spends credits carries an idempotency key, so an automatic retry can never
+  be charged twice.
 - No `eval`, no `Function`, no dependencies at run time.
 
 ## What stays your job
