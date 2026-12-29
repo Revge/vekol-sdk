@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Tool descriptions and local estimates follow the current prices: translation 1 credit per 150
+  characters, grammar and spelling 1 per 200 (at least 2 per request), subtitle translation 6 per
+  minute.
+
 ## 0.2.0
 
 - Paid calls carry an idempotency key and are repeated once under it after a server error,

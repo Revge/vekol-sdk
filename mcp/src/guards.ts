@@ -262,6 +262,7 @@ export const PRICES = {
   ttsCharsPerCredit: 150,
   translateCharsPerCredit: 150,
   grammarSpellCharsPerCredit: 200,
+  textMinCredits: 2,
   sttPerMinute: 5,
   subtitlePerMinute: 5,
   subtitleTranslatePerMinute: 6,
@@ -269,7 +270,8 @@ export const PRICES = {
   ocrMax: 6,
 } as const;
 
-export const byChars = (chars: number, perCredit: number): number => Math.max(1, Math.ceil(chars / perCredit));
+export const byChars = (chars: number, perCredit: number, min = 1): number =>
+  Math.max(1, min, Math.ceil(chars / perCredit));
 export const byMinutes = (seconds: number, perMinute: number): number => Math.max(1, Math.ceil(seconds / 60)) * perMinute;
 
 /**

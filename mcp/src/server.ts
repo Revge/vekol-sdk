@@ -28,7 +28,7 @@ import {
   maskKey,
 } from './sdk.js';
 
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.2.1';
 
 /** Text longer than this is saved to a file instead of being returned inline. */
 const INLINE_CHARS = 20_000;
@@ -357,7 +357,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     call: (t: string, maxCredits: number) => Promise<{ result: string; creditsCharged: number | null; creditsBalance: number | null }>,
   ): void =>
     tool(name, { title, description, input: { text: text.describe('Kurdish text, up to 20,000 characters.') } }, async (a) => {
-      const out = await spend(byChars(a.text.length, perCredit), 'this check', (maxCredits) => call(a.text, maxCredits));
+      const out = await spend(byChars(a.text.length, perCredit, PRICES.textMinCredits), 'this check', (maxCredits) => call(a.text, maxCredits));
       return { result: out.result, credits: credits(out.creditsCharged, out.creditsBalance) };
     });
 
@@ -366,7 +366,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     {
       title: 'Vekol: translate',
       description:
-        'Translate text to or from Kurdish (and between other languages). SPENDS CREDITS: 1 per 150 characters. ' +
+        'Translate text to or from Kurdish (and between other languages). SPENDS CREDITS: 1 per 150 characters (at least 2). ' +
         'Returns the translation and the credits charged and left.',
       input: {
         text: text.describe('The text to translate, up to 20,000 characters.'),
@@ -375,7 +375,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       },
     },
     async (a) => {
-      const out = await spend(byChars(a.text.length, PRICES.translateCharsPerCredit), 'this translation', (maxCredits) =>
+      const out = await spend(byChars(a.text.length, PRICES.translateCharsPerCredit, PRICES.textMinCredits), 'this translation', (maxCredits) =>
         vekol.translate({ text: a.text, target: a.target, source: a.source, maxCredits }),
       );
       return { result: out.result, note: UNTRUSTED, credits: credits(out.creditsCharged, out.creditsBalance) };
@@ -384,14 +384,14 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
   textTool(
     'vekol_check_spelling',
     'Vekol: check spelling',
-    'Correct the spelling of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters. Returns the corrected text.',
+    'Correct the spelling of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters (at least 2). Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
     (t, maxCredits) => vekol.spell(t, { maxCredits }),
   );
   textTool(
     'vekol_check_grammar',
     'Vekol: check grammar',
-    'Correct the grammar of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters. Returns the corrected text.',
+    'Correct the grammar of Kurdish (Sorani) text. SPENDS CREDITS: 1 per 200 characters (at least 2). Returns the corrected text.',
     PRICES.grammarSpellCharsPerCredit,
     (t, maxCredits) => vekol.grammar(t, { maxCredits }),
   );

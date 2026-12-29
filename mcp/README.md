@@ -71,12 +71,12 @@ Give the server a key of its own with only the scopes you need, so you can revok
 
 | tool | what it does | credits |
 |---|---|---|
-| `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder | 1 per 150 characters |
+| `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder | 1 per 150 characters (at least 2) |
 | `vekol_list_voices` | The built-in voices (id, language, gender, style) | free |
 | `vekol_speech_to_text` | Audio file → text (wav, mp3, m4a, webm, ogg, flac; ≤ 25 MB, ≤ 10 min) | 5 per started minute |
-| `vekol_translate` | Translate text | 1 per 150 characters |
-| `vekol_check_spelling` | Correct Kurdish spelling | 1 per 200 characters |
-| `vekol_check_grammar` | Correct Kurdish grammar | 1 per 200 characters |
+| `vekol_translate` | Translate text | 1 per 150 characters (at least 2) |
+| `vekol_check_spelling` | Correct Kurdish spelling | 1 per 200 characters (at least 2) |
+| `vekol_check_grammar` | Correct Kurdish grammar | 1 per 200 characters (at least 2) |
 | `vekol_ocr` | Image → text (png, jpg, webp, heic, tiff; ≤ 15 MB) | 3 (6 above 2 megapixels) |
 | `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations | 5 per minute + 6 per minute per translation |
 | `vekol_subtitles_status` | Progress of a subtitle job | free |
