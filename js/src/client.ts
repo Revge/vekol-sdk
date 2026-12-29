@@ -35,17 +35,17 @@ export class Vekol extends APIClient {
     this.dub = new Dub(this);
   }
 
-  /** Translate text. 1 credit per 400 characters. */
+  /** Translate text. 1 credit per 150 characters (at least 2). */
   translate(params: TranslateParams): Promise<TextResult> {
     return translate(this, params);
   }
 
-  /** Correct the spelling of Kurdish text. 1 credit per 500 characters. */
+  /** Correct the spelling of Kurdish text. 1 credit per 200 characters (at least 2). */
   spell(text: string, options?: RequestOptions): Promise<TextResult> {
     return spell(this, text, options);
   }
 
-  /** Correct the grammar of Kurdish text. 1 credit per 500 characters. */
+  /** Correct the grammar of Kurdish text. 1 credit per 200 characters (at least 2). */
   grammar(text: string, options?: RequestOptions): Promise<TextResult> {
     return grammar(this, text, options);
   }

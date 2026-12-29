@@ -72,7 +72,7 @@ export class Subtitles {
 
   /**
    * Start a subtitle project for a video or audio file (up to 60 minutes). Returns at once;
-   * follow it with `wait()` or `get()`. 5 credits per started minute, plus 3 per minute for
+   * follow it with `wait()` or `get()`. 5 credits per started minute, plus 6 per minute for
    * each language in `translate`; refunded if the job fails. Large files are uploaded in
    * 8 MB pieces automatically.
    */
@@ -144,7 +144,7 @@ export class Subtitles {
     return new TextDecoder().decode(res.bytes);
   }
 
-  /** Translate a finished project into one more language. 3 credits per started minute. */
+  /** Translate a finished project into one more language. 6 credits per started minute. */
   async translate(id: string, language: string, opts: RequestOptions = {}): Promise<SubtitleJob & Credits> {
     if (typeof language !== 'string' || !language.trim()) {
       throw new VekolError('A translation language is required');

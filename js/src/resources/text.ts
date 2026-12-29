@@ -38,7 +38,7 @@ async function textCall(
   return { result: typeof data?.result === 'string' ? data.result : '', ...credits };
 }
 
-/** Translate text. 1 credit per 400 characters. */
+/** Translate text. 1 credit per 150 characters (at least 2). */
 export async function translate(client: APIClient, params: TranslateParams): Promise<TextResult> {
   needText(params?.text);
   if (typeof params.target !== 'string' || !params.target.trim()) {
@@ -52,13 +52,13 @@ export async function translate(client: APIClient, params: TranslateParams): Pro
   );
 }
 
-/** Correct the spelling of Kurdish text. 1 credit per 500 characters. */
+/** Correct the spelling of Kurdish text. 1 credit per 200 characters (at least 2). */
 export async function spell(client: APIClient, text: string, opts: RequestOptions = {}): Promise<TextResult> {
   needText(text);
   return textCall(client, '/v1/spell', { text }, opts);
 }
 
-/** Correct the grammar of Kurdish text. 1 credit per 500 characters. */
+/** Correct the grammar of Kurdish text. 1 credit per 200 characters (at least 2). */
 export async function grammar(client: APIClient, text: string, opts: RequestOptions = {}): Promise<TextResult> {
   needText(text);
   return textCall(client, '/v1/grammar', { text }, opts);
