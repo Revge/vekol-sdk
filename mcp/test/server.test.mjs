@@ -246,14 +246,14 @@ test('dubbing: create → status → download; the file name comes from the serv
 
 test('the per-call limit refuses an expensive job before anything is uploaded', async () => {
   const before = stub.requests.length;
-  const res = await call('vekol_dub_create', { path: 'long.mp4', target: 'ckb', rightsAccepted: true }); // 14 min → 2100 credits
+  const res = await call('vekol_dub_create', { path: 'long.mp4', target: 'ckb', rightsAccepted: true }); // 14 min → 3500 credits
   assert.equal(res.isError, true);
-  assert.match(res.text, /about 2100 credits, above this server's limit of 500 credits per call.*VEKOL_MCP_MAX_CREDITS_PER_CALL/s);
+  assert.match(res.text, /about 3500 credits, above this server's limit of 500 credits per call.*VEKOL_MCP_MAX_CREDITS_PER_CALL/s);
   const mkv = Buffer.alloc(3_000_000, 1);
   mkv.set([0x1a, 0x45, 0xdf, 0xa3]);
   writeFileSync(path.join(dirs.work, 'unknown.mkv'), mkv); // length unreadable → guessed long
   const guess = await call('vekol_dub_create', { path: 'unknown.mkv', target: 'ckb', rightsAccepted: true });
-  assert.match(guess.text, /length could not be read.*about 2250 credits/s);
+  assert.match(guess.text, /length could not be read.*about 3750 credits/s);
   assert.equal(stub.requests.length, before);
 });
 
@@ -292,17 +292,17 @@ test('every paid call tells the server its limit; free calls do not', async () =
 });
 
 test('the server enforces the limit on the REAL price: a file that lies about its length is refused, nothing charged', async () => {
-  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '400' });
-  // Header says 61 s (≈ 300 credits, under the limit); the server measures 14 minutes.
+  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '600' });
+  // Header says 61 s (≈ 500 credits, under the limit); the server measures 14 minutes.
   stub.routes['POST /v1/dub'] = ({ req, json }) => {
-    assert.equal(req.headers['x-vekol-max-credits'], '400');
+    assert.equal(req.headers['x-vekol-max-credits'], '600');
     json(402, { success: false, message: 'This call would cost 2100 credits', errorCode: 'MAX_CREDITS_EXCEEDED', credits: 2100 });
   };
   stub.routes['POST /v1/stt'] = ({ json }) => json(402, { success: false, message: 'over', errorCode: 'MAX_CREDITS_EXCEEDED', credits: 50 });
   try {
     const dub = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }, c);
     assert.equal(dub.isError, true);
-    assert.match(dub.text, /Refused by the Vekol server before anything was charged: this dub would really cost 2100 credits, above the 400 credits this call was allowed/);
+    assert.match(dub.text, /Refused by the Vekol server before anything was charged: this dub would really cost 2100 credits, above the 600 credits this call was allowed/);
     assert.match(dub.text, /VEKOL_MCP_MAX_CREDITS_PER_CALL.*VEKOL_MCP_MAX_CREDITS_PER_SESSION/s);
     const stt = await call('vekol_speech_to_text', { path: 'clip.wav' }, c);
     assert.match(stt.text, /would really cost 50 credits/);
@@ -314,7 +314,7 @@ test('the server enforces the limit on the REAL price: a file that lies about it
 });
 
 test('an older server that ignores the limit: an over-limit job is deleted again and the model is told', async () => {
-  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '400', VEKOL_MCP_MAX_CREDITS_PER_SESSION: '3200' });
+  const c = await connect({ VEKOL_MCP_MAX_CREDITS_PER_CALL: '600', VEKOL_MCP_MAX_CREDITS_PER_SESSION: '3200' });
   const deleted = [];
   stub.routes['POST /v1/dub'] = ({ json }) => json(201, ok(dubJob({ id: 'big1', credits: 2100, durationSeconds: 840 })), credit(2100, 1));
   stub.routes['DELETE /v1/dub/big1'] = ({ json }) => (deleted.push('big1'), json(200, ok(null)));
@@ -323,7 +323,7 @@ test('an older server that ignores the limit: an over-limit job is deleted again
   try {
     const dub = await call('vekol_dub_create', { path: 'short.mp4', target: 'ckb', rightsAccepted: true }, c);
     assert.equal(dub.isError, true);
-    assert.match(dub.text, /was charged 2100 credits by the server — more than the 400 credits this call was allowed.*The job was deleted\..*do not start it again/s);
+    assert.match(dub.text, /was charged 2100 credits by the server — more than the 600 credits this call was allowed.*The job was deleted\..*do not start it again/s);
     const sub = await call('vekol_subtitles_create', { path: 'short.mp4' }, c);
     assert.match(sub.text, /charged 999 credits.*could not be cancelled and will finish \(id big2\)/s);
     assert.deepEqual(deleted, ['big1', 'big2']);
@@ -396,7 +396,7 @@ test('a paid call that fails once is repeated under the same idempotency key; se
     // "Still running" after a lost first attempt is unknown too — not a free 4xx.
     stub.routes['POST /v1/spell'] = ({ json }) => json(409, { success: false, message: 'still running', errorCode: 'IDEMPOTENCY_IN_PROGRESS' }, { 'Retry-After': '90' }); // longer than the SDK will wait: reported at once
     const running = await call('vekol_check_spelling', { text: 'a' }, c);
-    assert.match(running.text, /IdempotencyError.*still running.*1 credits were counted against this session/s);
+    assert.match(running.text, /IdempotencyError.*still running.*2 credits were counted against this session/s);
     // The audio of a finished, charged first attempt cannot be sent again.
     let tries = 0;
     stub.routes['POST /v1/tts/stream'] = ({ req, json }) => (++tries === 1 ? req.socket.destroy() : json(409, { success: false, message: 'x', errorCode: 'IDEMPOTENCY_NOT_REPLAYABLE' }));

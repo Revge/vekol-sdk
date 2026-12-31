@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- Dubbing estimates follow the current price: 250 credits per started minute (was 150), so the
+  spend caps check the real cost before a dub starts.
+
 ## 0.2.1
 
 - Tool descriptions and local estimates follow the current prices: translation 1 credit per 150

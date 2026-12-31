@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- The dubbing description shows the current price: 250 credits per started minute through the
+  API. No change in behaviour.
+
 ## 0.2.1
 
 - Method descriptions and the README show the current prices: translation 1 credit per 150

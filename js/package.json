@@ -1,6 +1,6 @@
 {
   "name": "vekol",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Official JavaScript/TypeScript SDK for the Vekol API — Kurdish AI: text-to-speech, speech-to-text, translation, spelling, grammar, OCR, subtitles and dubbing.",
   "keywords": ["vekol", "kurdish", "sorani", "tts", "stt", "text-to-speech", "speech-to-text", "translation", "ocr", "subtitles", "dubbing", "sdk"],
   "author": "Darvan Shvan (https://vekol.krd)",

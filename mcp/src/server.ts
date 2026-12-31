@@ -28,7 +28,7 @@ import {
   maskKey,
 } from './sdk.js';
 
-export const SERVER_VERSION = '0.2.1';
+export const SERVER_VERSION = '0.2.2';
 
 /** Text longer than this is saved to a file instead of being returned inline. */
 const INLINE_CHARS = 20_000;
