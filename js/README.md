@@ -159,7 +159,7 @@ const { lines } = await vekol.dub.lines(job.id);
 await vekol.dub.updateLines(job.id, [{ id: lines[0].id, text: 'سڵاو' }]); // re-voices those lines, free
 ```
 
-Also `get(id)`, `list()`, `delete(id)`. Up to 15 minutes; 150 credits per started minute, refunded
+Also `get(id)`, `list()`, `delete(id)`. Up to 15 minutes; 250 credits per started minute, refunded
 in full if the dub fails. The result is kept for 72 hours. Needs a key with the `tts` scope.
 
 `wait()` takes `{ pollIntervalMs, timeoutMs, signal, onProgress }`; it throws `JobFailedError`

@@ -266,7 +266,7 @@ export const PRICES = {
   sttPerMinute: 5,
   subtitlePerMinute: 5,
   subtitleTranslatePerMinute: 6,
-  dubPerMinute: 150,
+  dubPerMinute: 250,
   ocrMax: 6,
 } as const;
 
