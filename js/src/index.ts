@@ -29,6 +29,8 @@ export type {
   VoiceCreateParams,
 } from './resources/tts.js';
 export type {
+  SubtitleBurn,
+  SubtitleBurnOptions,
   SubtitleCreateOptions,
   SubtitleCue,
   SubtitleJob,
@@ -37,3 +39,14 @@ export type {
   SubtitleTrackOptions,
 } from './resources/subtitles.js';
 export type { Download, DownloadStream, DubCreateOptions, DubJob, DubLine, DubLines } from './resources/dub.js';
+export { verifyWebhook } from './webhooks.js';
+export type {
+  DubWebhookEvent,
+  SubtitlesBurnWebhookEvent,
+  SubtitlesTranslationWebhookEvent,
+  SubtitlesWebhookEvent,
+  VerifyWebhookOptions,
+  WebhookEvent,
+  WebhookEventType,
+  WebhookTestEvent,
+} from './webhooks.js';

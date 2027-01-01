@@ -434,6 +434,48 @@ class Vekol:
             upload.release(reader)
         return upload_id
 
+    def _download(self, link: Any, path: T.PathLike, overwrite: bool) -> str:
+        """Stream a result file to ``path``: checked link, no API key, ``.part`` then move."""
+        url = core.check_download_url(link, self._host, self._local, self._options["download_hosts"])
+        target = os.fspath(path)
+        if not overwrite and os.path.exists(target):
+            raise FileExistsError(target)
+        partial = target + ".part"
+        safe = core.safe_url(url)
+        resp = self._request(
+            "GET", absolute_url=url, auth=False, stream=True, accept="*/*", idempotent=True
+        )
+        ok = False
+        try:
+            declared = core.int_header(resp.headers, "content-length")
+            if declared is not None and declared > core.MAX_DOWNLOAD_BYTES:
+                raise E.APIResponseValidationError("The file is larger than the SDK accepts.", method="GET", url=safe)
+            written = 0
+            with open(partial, "wb") as fh:
+                for piece in resp.iter_bytes():
+                    written += len(piece)
+                    if written > core.MAX_DOWNLOAD_BYTES:
+                        raise E.APIResponseValidationError(
+                            "The file is larger than the SDK accepts.", method="GET", url=safe
+                        )
+                    fh.write(piece)
+            if declared is not None and written != declared and "content-encoding" not in resp.headers:
+                raise E.APIConnectionError("The download ended early.", method="GET", url=safe)
+            ok = True
+        except httpx.TimeoutException:
+            raise E.APITimeoutError("The download stalled.", method="GET", url=safe) from None
+        except httpx.TransportError:
+            raise E.APIConnectionError("The download was interrupted.", method="GET", url=safe) from None
+        finally:
+            resp.close()
+            if not ok:
+                try:
+                    os.remove(partial)
+                except OSError:
+                    pass
+        os.replace(partial, target)
+        return target
+
     def _wait(
         self,
         fetch: Callable[[], Any],
@@ -612,9 +654,13 @@ class TTS:
     ) -> T.TTSResult:
         """Synthesize ``text`` and return the whole clip (WAV).
 
-        ``voice`` is a named voice (``aryan``, ``shilan``, ``grace``…) or a custom voice id;
-        ``language`` (``ckb`` | ``ar`` | ``en`` | ``auto``) is used when ``voice`` is omitted;
-        ``quality`` is ``fast`` | ``balanced`` | ``high``; ``speed`` 0.5–2.0.
+        ``voice`` is a named voice (``aryan``, ``shilan``, ``baran``, ``grace``…) or a custom
+        voice id; ``language`` is used when ``voice`` is omitted: ``ckb`` (Sorani, default) |
+        ``kmr`` (Kurmanji; Latin letters — text in Arabic letters is converted) | ``bad``
+        (Badini; Arabic letters) | ``ar`` | ``en`` | ``auto``. The Kurmanji voices (``baran``,
+        ``serhad``, ``renas``, ``welat``, ``ciwan``, ``berfin``, ``zelal``) speak Badini when
+        ``language="bad"`` is passed with them. ``quality`` is ``fast`` | ``balanced`` |
+        ``high``; ``speed`` 0.5–2.0.
         """
         raw = self._client._request(
             "POST",
@@ -722,7 +768,11 @@ class STT:
         max_credits: Optional[int] = None,
         idempotency_key: Optional[str] = None,
     ) -> T.Transcription:
-        """Transcribe an audio file (up to 10 minutes). ``language``: ``ckb`` (default) | ``ar`` | ``en``."""
+        """Transcribe an audio file (up to 10 minutes).
+
+        ``language``: ``ckb`` (Sorani, default) | ``kmr`` (Kurmanji) | ``bad`` (Badini) |
+        ``ar`` | ``en``. There is no auto-detect: Kurmanji and Badini must be chosen.
+        """
         return self._transcribe(
             "/v1/stt", Upload(file, filename, default_name="audio.wav"), language, False, max_credits, idempotency_key
         )
@@ -757,6 +807,7 @@ class STT:
         """A live speech-to-text session (WebSocket). Needs ``pip install 'vekol[realtime]'``.
 
         Send raw PCM (signed 16-bit little-endian, 16 kHz, mono) at the speed of speech.
+        ``language``: ``ckb`` (default) | ``kmr`` | ``bad`` | ``ar`` | ``en``.
         The API key travels in the handshake header; with ``token=`` the token is used
         instead and the key is not sent at all.
         """
@@ -793,6 +844,7 @@ class Subtitles:
         language: Optional[str] = None,
         translate: Optional[Union[str, Sequence[str]]] = None,
         speakers: bool = False,
+        keep_media: bool = False,
         filename: Optional[str] = None,
         chunked: Optional[bool] = None,
         on_progress: Optional[ProgressCallback] = None,
@@ -803,8 +855,11 @@ class Subtitles:
 
         ``file`` is a path, bytes or a binary file object; files above ~90 MB are sent
         through the chunked upload automatically (``chunked=True`` forces it).
-        ``language`` is the spoken language (default: detect), ``translate`` the languages
-        to translate into, ``speakers=True`` tells the speakers apart.
+        ``language`` is the spoken language (default: detect — but Kurmanji ``kmr`` and
+        Badini ``bad`` are never detected: name them), ``translate`` the languages to
+        translate into, ``speakers=True`` tells the speakers apart. ``keep_media=True``
+        keeps the uploaded video for 72 hours so a video with burned-in subtitles can be
+        made from it (``burn``).
         """
         core.max_credits(max_credits)  # fail before any upload starts
         idempotency_key = core.idempotency_key(idempotency_key)
@@ -822,6 +877,8 @@ class Subtitles:
                     form["translate"] = ",".join(targets)
                 if speakers:
                     form["speakers"] = "true"
+                if keep_media:
+                    form["keepMedia"] = "true"
                 if on_progress:
                     on_progress(0, up.size)
                 data, raw = self._client._json("POST", self._PREFIX, upload=up, form=form, spend=max_credits, idem=idempotency_key)
@@ -836,6 +893,8 @@ class Subtitles:
             body["translate"] = targets
         if speakers:
             body["speakers"] = True
+        if keep_media:
+            body["keepMedia"] = True
         data, raw = self._client._json("POST", self._PREFIX, json_body=body, spend=max_credits, idem=idempotency_key)
         return T.SubtitleJob._from(core.expect_object(data, "POST", raw.url), *core.meta(raw.headers))
 
@@ -925,6 +984,97 @@ class Subtitles:
         )
         return job
 
+    def burn(
+        self,
+        job_id: str,
+        language: str = "original",
+        *,
+        size: Optional[str] = None,
+        look: Optional[str] = None,
+        position: Optional[str] = None,
+        speakers: Optional[bool] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> T.SubtitleBurn:
+        """Start making a video with the subtitles burned into the picture (an MP4). Free.
+
+        Needs a video project that was started with ``keep_media=True``, not longer than
+        30 minutes. ``language`` is ``"original"`` or the code of any ready track; ``size``
+        is ``small`` | ``medium`` (default) | ``large``; ``look`` is ``outline`` (default) |
+        ``box``; ``position`` is ``bottom`` (default) | ``top``; ``speakers=True`` leads each
+        speaker's turn with their name. One burn runs at a time per organization
+        (``RateLimitError`` otherwise). Returns at once — see ``wait_burn``.
+        """
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("language is required: 'original' or the code of a ready track")
+        body: Dict[str, Any] = {"language": language}
+        for name, value, allowed in (
+            ("size", size, ("small", "medium", "large")),
+            ("look", look, ("outline", "box")),
+            ("position", position, ("bottom", "top")),
+        ):
+            if value is None:
+                continue
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+            body[name] = value
+        if speakers is not None:
+            body["speakers"] = speakers is True
+        data, raw = self._client._json(
+            "POST", f"{self._PREFIX}/{core.path_id(job_id)}/burn", json_body=body, idem=idempotency_key
+        )
+        return T.SubtitleBurn._from(core.expect_object(data, "POST", raw.url), core.replayed(raw.headers))
+
+    def get_burn(self, job_id: str) -> T.SubtitleBurn:
+        """The state of a project's burned-in video (``status`` is ``none`` when none was started)."""
+        data, raw = self._client._json("GET", f"{self._PREFIX}/{core.path_id(job_id)}/burn")
+        return T.SubtitleBurn._from(core.expect_object(data, "GET", raw.url))
+
+    def wait_burn(
+        self,
+        job_id: str,
+        *,
+        timeout: float = 3600.0,
+        poll_interval: float = 2.0,
+        max_poll_interval: float = 15.0,
+        on_update: Optional[Callable[[T.SubtitleBurn], None]] = None,
+    ) -> T.SubtitleBurn:
+        """Poll until the burned-in video is ``done``.
+
+        Raises ``JobFailedError`` if the burn failed, ``JobTimeoutError`` after ``timeout``
+        seconds, and ``VekolError`` when no burn was started for the project.
+        """
+
+        def fetch() -> T.SubtitleBurn:
+            burn = self.get_burn(job_id)
+            if burn.status == "none":
+                raise E.VekolError("No burned-in video was started for this project; call burn() first.")
+            return burn
+
+        def finished(burn: T.SubtitleBurn) -> bool:
+            return burn.status == "done"
+
+        burn: T.SubtitleBurn = self._client._wait(
+            fetch, finished, "burned-in video", timeout, poll_interval, max_poll_interval, on_update
+        )
+        return burn
+
+    def download_burn(
+        self, job: Union[str, T.SubtitleJob], path: T.PathLike, *, overwrite: bool = True
+    ) -> str:
+        """Download the finished burned-in video of a project to ``path`` (a path YOU choose).
+
+        The signed link is fetched fresh, must be https on the API's own host (or one of
+        ``download_hosts``), and is requested WITHOUT the API key. The file is streamed
+        to ``<path>.part`` and moved into place when complete.
+        """
+        job_id = job.id if isinstance(job, T.SubtitleJob) else job
+        fresh = self.get_burn(job_id)
+        if fresh.status != "done" or not fresh.url:
+            raise E.VekolError(
+                f"The project has no burned-in video to download (status: {fresh.status or 'unknown'})."
+            )
+        return self._client._download(fresh.url, path, overwrite)
+
 
 # ================================================================== dubbing
 
@@ -958,8 +1108,9 @@ class Dub:
     ) -> T.DubJob:
         """Start a dub (a job — see ``wait``). Charged per started minute up front.
 
-        ``target`` is the language to dub into; ``voice`` is ``actor`` (default) or
-        ``native``. ``rights_accepted=True`` is required: with it YOU confirm that you hold
+        ``target`` is the language to dub into; ``source`` the spoken language (default:
+        detect — Kurmanji ``kmr`` and Badini ``bad`` are never detected: name them);
+        ``voice`` is ``actor`` (default) or ``native``. ``rights_accepted=True`` is required: with it YOU confirm that you hold
         the rights to the content and to the voices in it.
         """
         core.max_credits(max_credits)  # fail before any upload starts
@@ -1079,42 +1230,4 @@ class Dub:
         fresh = self.get(job_id)
         if fresh.status != "done" or not fresh.file_url:
             raise E.VekolError(f"The dub has no file to download (status: {fresh.status or 'unknown'}).")
-        url = core.check_download_url(fresh.file_url, client._host, client._local, client._options["download_hosts"])
-        target = os.fspath(path)
-        if not overwrite and os.path.exists(target):
-            raise FileExistsError(target)
-        partial = target + ".part"
-        safe = core.safe_url(url)
-        resp = client._request(
-            "GET", absolute_url=url, auth=False, stream=True, accept="*/*", idempotent=True
-        )
-        ok = False
-        try:
-            declared = core.int_header(resp.headers, "content-length")
-            if declared is not None and declared > core.MAX_DOWNLOAD_BYTES:
-                raise E.APIResponseValidationError("The file is larger than the SDK accepts.", method="GET", url=safe)
-            written = 0
-            with open(partial, "wb") as fh:
-                for piece in resp.iter_bytes():
-                    written += len(piece)
-                    if written > core.MAX_DOWNLOAD_BYTES:
-                        raise E.APIResponseValidationError(
-                            "The file is larger than the SDK accepts.", method="GET", url=safe
-                        )
-                    fh.write(piece)
-            if declared is not None and written != declared and "content-encoding" not in resp.headers:
-                raise E.APIConnectionError("The download ended early.", method="GET", url=safe)
-            ok = True
-        except httpx.TimeoutException:
-            raise E.APITimeoutError("The download stalled.", method="GET", url=safe) from None
-        except httpx.TransportError:
-            raise E.APIConnectionError("The download was interrupted.", method="GET", url=safe) from None
-        finally:
-            resp.close()
-            if not ok:
-                try:
-                    os.remove(partial)
-                except OSError:
-                    pass
-        os.replace(partial, target)
-        return target
+        return client._download(fresh.file_url, path, overwrite)

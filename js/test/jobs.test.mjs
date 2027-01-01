@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 
-import { APITimeoutError, JobFailedError, NotFoundError, Vekol, VekolError } from '../dist/esm/index.js';
+import { APITimeoutError, BadRequestError, JobFailedError, NotFoundError, RateLimitError, Vekol, VekolError } from '../dist/esm/index.js';
 import { KEY, ok, startStub } from './stub.mjs';
 
 let stub;
@@ -19,6 +19,7 @@ test('subtitles: a small file goes up in one multipart request', async () => {
     assert.match(text, /name="language"\r\n\r\nckb/);
     assert.match(text, /name="translate"\r\n\r\nen,ar/);
     assert.match(text, /name="speakers"\r\n\r\ntrue/);
+    assert.doesNotMatch(text, /name="keepMedia"/, 'only sent when asked for');
     json(202, ok(job(), 'Subtitles started'), { 'X-Vekol-Credits-Charged': '16', 'X-Vekol-Credits-Balance': '84' });
   });
   const progress = [];
@@ -238,6 +239,131 @@ test('download: only the API host (or downloadHosts); the key goes to the API or
       assert.throws(() => client({ downloadHosts: bad }), /downloadHosts/);
     }
     await assert.rejects(() => c.dub.download('d0'), /no file yet/);
+  } finally {
+    await cdn.close();
+  }
+});
+
+test('subtitles: keepMedia is a form field; Kurmanji and Badini are ordinary language codes', async () => {
+  const seen = [];
+  route('POST /v1/subtitles', ({ body, json }) => {
+    seen.push(body.toString('latin1'));
+    json(202, ok(job({ language: 'kmr', mediaKept: true, mediaExpiresAt: '2027-01-04T10:00:00.000Z' })));
+  });
+  route('POST /v1/dub', ({ body, json }) => {
+    seen.push(body.toString('latin1'));
+    json(201, ok({ id: 'd2', status: 'queued', sourceLanguage: 'bad', targetLanguage: 'kmr', fileUrl: null }));
+  });
+  const c = client();
+  const out = await c.subtitles.create(new Uint8Array(100), { filename: 'film.mp4', language: 'kmr', translate: ['bad'], keepMedia: true });
+  assert.match(seen[0], /name="keepMedia"\r\n\r\ntrue/);
+  assert.match(seen[0], /name="language"\r\n\r\nkmr/);
+  assert.match(seen[0], /name="translate"\r\n\r\nbad/);
+  assert.deepEqual([out.mediaKept, out.mediaExpiresAt], [true, '2027-01-04T10:00:00.000Z']);
+  await c.subtitles.create(new Uint8Array(100), { filename: 'film.mp4', keepMedia: false });
+  assert.doesNotMatch(seen[1], /keepMedia/);
+  await c.dub.create(new Uint8Array(100), { filename: 'film.mp4', source: 'bad', target: 'kmr', rightsAccepted: true });
+  assert.match(seen[2], /name="source"\r\n\r\nbad/);
+  assert.match(seen[2], /name="target"\r\n\r\nkmr/);
+});
+
+test('burn: start (free, keyed, checked), status, wait — done, failed, never started', async () => {
+  const burn = (extra = {}) => ({ status: 'queued', progress: 0, url: null, error: null, ...extra });
+  const posts = [];
+  route('POST /v1/subtitles/b1/burn', ({ req, body, json, n }) => {
+    posts.push({ body: JSON.parse(body), key: req.headers['idempotency-key'], cap: req.headers['x-vekol-max-credits'] });
+    if (n === 1) return json(502, { success: false, message: 'bad gateway' });
+    json(202, ok(burn(), 'Burn started'), { 'X-Vekol-Credits-Charged': '0', 'Idempotent-Replayed': 'true' });
+  });
+  const c = client();
+  const started = await c.subtitles.burn('b1', { language: 'ckb', size: 'large', look: 'box', position: 'top', speakers: true, maxCredits: 5 });
+  assert.deepEqual(started, { status: 'queued', progress: 0, url: null, error: null, replayed: true });
+  assert.equal(posts.length, 2, 'retried once after the 502');
+  assert.deepEqual(posts[0].body, { language: 'ckb', size: 'large', look: 'box', position: 'top', speakers: true });
+  assert.match(posts[0].key, /^[A-Za-z0-9_\-:.]{8,128}$/);
+  assert.equal(posts[0].key, posts[1].key, 'the retry carried the same idempotency key');
+  assert.equal(posts[0].cap, undefined, 'a burn is free: no spending limit is sent');
+  await c.subtitles.burn('b1', { language: 'original' });
+  assert.deepEqual(posts.at(-1).body, { language: 'original' }, 'defaults are left to the server');
+
+  const sent = stub.requests.length;
+  await assert.rejects(() => c.subtitles.burn('b1', {}), /language/);
+  await assert.rejects(() => c.subtitles.burn('b1', { language: 'ckb', size: 'huge' }), /size must be small, medium or large/);
+  await assert.rejects(() => c.subtitles.burn('b1', { language: 'ckb', look: 'shadow' }), /look must be outline or box/);
+  await assert.rejects(() => c.subtitles.burn('b1', { language: 'ckb', position: 'middle' }), /position must be bottom or top/);
+  await assert.rejects(() => c.subtitles.burn('..', { language: 'ckb' }), /Invalid id/);
+  assert.equal(stub.requests.length, sent, 'refused before anything was sent');
+
+  // The API's own refusals keep their classes and are never retried.
+  route('POST /v1/subtitles/nomedia/burn', ({ json }) => json(400, { success: false, message: 'This project was not started with keepMedia' }));
+  route('POST /v1/subtitles/busy/burn', ({ json }) => json(429, { success: false, message: 'A burn is already running' }, { 'Retry-After': '600' }));
+  await assert.rejects(() => c.subtitles.burn('nomedia', { language: 'ckb' }), (e) => e instanceof BadRequestError && /keepMedia/.test(e.message));
+  await assert.rejects(() => c.subtitles.burn('busy', { language: 'ckb' }), RateLimitError);
+  assert.equal(stub.count('POST /v1/subtitles/nomedia/burn'), 1);
+  assert.equal(stub.count('POST /v1/subtitles/busy/burn'), 1);
+
+  let looks = 0;
+  route('GET /v1/subtitles/b1/burn', ({ req, json }) => {
+    assert.equal(req.headers['idempotency-key'], undefined);
+    looks++;
+    if (looks === 1) return json(200, ok(burn()));
+    if (looks === 2) return json(200, ok(burn({ status: 'running', progress: 55 })));
+    json(200, ok(burn({ status: 'done', progress: 100, url: `${stub.url}/api/subtitles/b1/burn/file?token=signed` })));
+  });
+  assert.equal((await c.subtitles.getBurn('b1')).status, 'queued');
+  const seen = [];
+  const done = await c.subtitles.waitBurn('b1', { pollIntervalMs: 500, onProgress: (b) => seen.push(b.progress) });
+  assert.deepEqual(seen, [55, 100]);
+  assert.equal(done.url, `${stub.url}/api/subtitles/b1/burn/file?token=signed`);
+
+  route('GET /v1/subtitles/b2/burn', ({ json }) => json(200, ok(burn({ status: 'failed', error: 'The video could not be encoded' }))));
+  const failed = await c.subtitles.waitBurn('b2').catch((e) => e);
+  assert.ok(failed instanceof JobFailedError);
+  assert.match(failed.message, /Burned-in video failed: The video could not be encoded/);
+  assert.equal(failed.job.status, 'failed');
+
+  route('GET /v1/subtitles/b3/burn', ({ json }) => json(200, ok(burn({ status: 'none' }))));
+  await assert.rejects(() => c.subtitles.waitBurn('b3'), /No burned-in video was started/);
+  route('GET /v1/subtitles/b4/burn', ({ json }) => json(200, ok(burn({ status: 'running', progress: 10 }))));
+  await assert.rejects(() => c.subtitles.waitBurn('b4', { pollIntervalMs: 500, timeoutMs: 700 }), APITimeoutError);
+});
+
+test('burn download: by project id, burn or link — only from the API host, the key to the API origin only', async () => {
+  const cdn = await startStub({ 'GET /burned.mp4': ({ res }) => res.writeHead(200, { 'content-type': 'video/mp4' }).end('CDN') });
+  try {
+    const link = `${stub.url}/api/subtitles/b1/burn/file?token=signed`;
+    route('GET /api/subtitles/b1/burn/file', ({ url, res }) => {
+      assert.equal(url.searchParams.get('token'), 'signed');
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': '6' }).end('BURNED');
+    });
+    route('GET /v1/subtitles/b1/burn', ({ json }) => json(200, ok({ status: 'done', progress: 100, url: link, error: null })));
+    route('GET /v1/subtitles/b0/burn', ({ json }) => json(200, ok({ status: 'running', progress: 40, url: null, error: null })));
+    const c = client();
+    const file = await c.subtitles.downloadBurn('b1');
+    assert.equal(Buffer.from(file.data).toString(), 'BURNED');
+    assert.equal(file.contentType, 'video/mp4');
+    assert.equal(stub.requests.at(-1).headers.authorization, `Bearer ${KEY}`); // same origin
+    assert.equal(stub.requests.at(-1).headers['idempotency-key'], undefined);
+    assert.equal(Buffer.from((await c.subtitles.downloadBurn(await c.subtitles.getBurn('b1'))).data).toString(), 'BURNED');
+    const streamed = await c.subtitles.downloadBurnStream(link);
+    assert.equal(streamed.size, 6);
+    assert.equal(await new Response(streamed.stream).text(), 'BURNED');
+
+    const elsewhere = `${cdn.url.replace('127.0.0.1', 'localhost')}/burned.mp4`;
+    route('GET /v1/subtitles/evil/burn', ({ json }) => json(200, ok({ status: 'done', progress: 100, url: elsewhere, error: null })));
+    for (const from of ['evil', elsewhere, { url: elsewhere }, 'https://files.example.com/a.mp4', 'https://169.254.169.254/latest/meta-data', { url: 'file:///etc/passwd' }, { url: `https://user:pw@127.0.0.1:${stub.port}/x` }]) {
+      await assert.rejects(() => c.subtitles.downloadBurn(from), /unexpected host|user name or password/, JSON.stringify(from));
+      await assert.rejects(() => c.subtitles.downloadBurnStream(from), /unexpected host|user name or password/);
+    }
+    assert.equal(cdn.requests.length, 0);
+
+    const allowed = client({ downloadHosts: ['localhost'] });
+    assert.equal(Buffer.from((await allowed.subtitles.downloadBurn(elsewhere)).data).toString(), 'CDN');
+    assert.equal(cdn.requests[0].headers.authorization, undefined, 'another host never sees the key');
+    const real = new Vekol({ apiKey: KEY });
+    await assert.rejects(() => real.subtitles.downloadBurn('http://api.vekol.krd/a.mp4'), /unencrypted/);
+    await assert.rejects(() => c.subtitles.downloadBurn('b0'), /no burned-in video yet/);
+    await assert.rejects(() => c.subtitles.downloadBurn({ url: null }), /no burned-in video yet/);
   } finally {
     await cdn.close();
   }

@@ -94,3 +94,10 @@ export class JobFailedError extends VekolError {
     this.job = job;
   }
 }
+
+/**
+ * A webhook request did not pass `verifyWebhook()`: the signature is missing, malformed or
+ * wrong, its time stamp is outside the tolerance, or the body is not an event. Answer such a
+ * request with 400 and do nothing else with it.
+ */
+export class WebhookVerificationError extends VekolError {}

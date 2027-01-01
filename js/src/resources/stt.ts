@@ -10,8 +10,11 @@ export interface Transcription extends Credits {
 }
 
 export interface TranscribeOptions extends FileOptions, RequestOptions {
-  /** `ckb` (default) | `ar` | `en`. There is no auto-detect. */
-  language?: 'ckb' | 'ar' | 'en' | (string & {});
+  /**
+   * `ckb` (Sorani, default) | `kmr` (Kurmanji) | `bad` (Badini) | `ar` | `en`. There is no
+   * auto-detect: Kurmanji and Badini in particular must be chosen.
+   */
+  language?: 'ckb' | 'kmr' | 'bad' | 'ar' | 'en' | (string & {});
 }
 
 export interface StreamToken {
@@ -23,8 +26,8 @@ export interface StreamToken {
 }
 
 export interface SttStreamParams {
-  /** `ckb` (default) | `ar` | `en`. */
-  language?: 'ckb' | 'ar' | 'en';
+  /** `ckb` (Sorani, default) | `kmr` (Kurmanji) | `bad` (Badini) | `ar` | `en`. */
+  language?: 'ckb' | 'kmr' | 'bad' | 'ar' | 'en';
   /** Send quick drafts while a phrase is being spoken. Default true. */
   partials?: boolean;
   /** The pause that ends a phrase, 300 – 2000 ms. Default 600. */
@@ -120,8 +123,8 @@ export class Stt {
   async stream(params: SttStreamParams = {}): Promise<SttStream> {
     const url = new URL(this.client.baseURL.replace(/^http/, 'ws') + '/v1/stt/stream');
     if (params.language !== undefined) {
-      if (!['ckb', 'ar', 'en'].includes(params.language)) {
-        throw new VekolError('language must be ckb, ar or en');
+      if (!['ckb', 'kmr', 'bad', 'ar', 'en'].includes(params.language)) {
+        throw new VekolError('language must be ckb, kmr, bad, ar or en');
       }
       url.searchParams.set('language', params.language);
     }

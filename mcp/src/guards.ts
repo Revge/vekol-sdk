@@ -190,7 +190,7 @@ export async function openForRead(
 // ---------------------------------------------------------------------------------------
 
 const OUTPUT_EXTS = new Set(['wav', 'mp3', 'srt', 'vtt', 'txt', 'json', 'mp4', 'webm', 'm4a', 'mkv', 'bin']);
-export type OutputKind = 'speech' | 'subtitles' | 'dub';
+export type OutputKind = 'speech' | 'subtitles' | 'burn' | 'dub';
 
 export interface OutputFile {
   path: string;

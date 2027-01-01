@@ -64,7 +64,7 @@ export async function grammar(client: APIClient, text: string, opts: RequestOpti
   return textCall(client, '/v1/grammar', { text }, opts);
 }
 
-/** Read the text in an image (png, jpg, webp, heic, tiff; up to 15 MB). 3–6 credits. */
+/** Read the text in an image (png, jpg, webp, heic, tiff; up to 15 MB). 3 credits (6 above 2 megapixels). */
 export async function ocr(
   client: APIClient,
   image: FileInput,

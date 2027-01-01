@@ -14,7 +14,7 @@ import {
   VekolError,
 } from './errors.js';
 
-export const VERSION = '0.2.2';
+export const VERSION = '0.3.0';
 export const DEFAULT_BASE_URL = 'https://api.vekol.krd';
 
 const MAX_ERROR_BODY = 64 * 1024;

@@ -28,6 +28,7 @@ __all__ = [
     "JobFailedError",
     "JobTimeoutError",
     "MissingDependencyError",
+    "WebhookVerificationError",
 ]
 
 
@@ -181,3 +182,11 @@ class JobTimeoutError(VekolError):
 
 class MissingDependencyError(VekolError, ImportError):
     """An optional dependency is not installed (``pip install 'vekol[realtime]'``)."""
+
+
+class WebhookVerificationError(VekolError):
+    """A webhook request did not pass ``verify_webhook()``.
+
+    The signature is missing, malformed or wrong, its time stamp is outside the tolerance,
+    or the body is not an event. Answer such a request with 400 and do nothing else with it.
+    """

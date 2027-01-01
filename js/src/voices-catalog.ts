@@ -1,14 +1,28 @@
 /** One built-in voice. Pass its `id` as `voice` to text-to-speech. */
 export interface BuiltInVoice {
   id: string;
-  /** `ckb` (Kurdish, Sorani), `en` or `ar`. */
-  language: 'ckb' | 'en' | 'ar';
+  /**
+   * `ckb` (Kurdish, Sorani), `kmr` (Kurdish, Kurmanji), `bad` (Kurdish, Badini), `en` or `ar`.
+   * The Badini voices are the Kurmanji ones: send `language: 'bad'` together with the voice.
+   */
+  language: 'ckb' | 'kmr' | 'bad' | 'en' | 'ar';
   gender: 'female' | 'male';
   /** What the voice was made for. */
   style: string;
 }
 
 type Row = [id: string, gender: 'f' | 'm', style: string];
+
+/** The same seven voices speak Kurmanji (by default) and Badini (with `language: 'bad'`). */
+const KURMANJI: Array<[id: string, gender: 'f' | 'm']> = [
+  ['baran', 'm'],
+  ['serhad', 'm'],
+  ['renas', 'm'],
+  ['welat', 'm'],
+  ['ciwan', 'm'],
+  ['berfin', 'f'],
+  ['zelal', 'f'],
+];
 
 const table: Record<BuiltInVoice['language'], Row[]> = {
   ckb: [
@@ -26,6 +40,8 @@ const table: Record<BuiltInVoice['language'], Row[]> = {
     ['zana', 'm', 'Announcer'],
     ['sirwan', 'm', 'Support agent'],
   ],
+  kmr: KURMANJI.map(([id, g]): Row => [id, g, 'Kurmanji voice (Latin letters)']),
+  bad: KURMANJI.map(([id, g]): Row => [id, g, 'Badini voice (Arabic letters) — send language "bad" with it']),
   en: [
     ['emma', 'f', 'Default female voice'],
     ['alex', 'm', 'Default male voice'],

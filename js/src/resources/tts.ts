@@ -5,10 +5,15 @@ import { VOICES, type BuiltInVoice } from '../voices-catalog.js';
 export interface TtsParams extends RequestOptions {
   /** The script, up to 20,000 characters. May hold `[happy]…[/happy]` and `[pause 1s]` tags. */
   text: string;
-  /** A voice name (`aryan`, `shilan`, `grace`, …) or the id of one of your custom voices. */
+  /** A voice name (`aryan`, `shilan`, `baran`, `grace`, …) or the id of one of your custom voices. */
   voice?: string | number;
-  /** `ckb` (default) | `ar` | `en` | `auto`. Ignored when `voice` is a named voice. */
-  language?: 'ckb' | 'ar' | 'en' | 'auto' | (string & {});
+  /**
+   * `ckb` (Sorani, default) | `kmr` (Kurmanji; Latin letters — text in Arabic letters is
+   * converted) | `bad` (Badini; Arabic letters) | `ar` | `en` | `auto`. A named voice sets the
+   * language itself, with one exception: the Kurmanji voices (`baran`, `serhad`, `renas`,
+   * `welat`, `ciwan`, `berfin`, `zelal`) speak Badini when `language` is `bad`.
+   */
+  language?: 'ckb' | 'kmr' | 'bad' | 'ar' | 'en' | 'auto' | (string & {});
   quality?: 'fast' | 'balanced' | 'high';
   /** 0.5 – 2.0 (1 = normal). */
   speed?: number;
@@ -122,7 +127,7 @@ export interface CustomVoice extends Credits {
 export class Voices {
   constructor(private readonly client: APIClient) {}
 
-  /** Design a voice from attributes for your organization (a flat credit charge). */
+  /** Design a voice from attributes for your organization. 20 credits, once. */
   async create(params: VoiceCreateParams): Promise<CustomVoice> {
     if (typeof params?.name !== 'string' || !params.name.trim()) {
       throw new VekolError('A voice name is required');

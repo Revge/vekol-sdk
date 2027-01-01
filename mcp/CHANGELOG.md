@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- **Kurmanji and Badini.** `vekol_text_to_speech`, `vekol_speech_to_text` and `vekol_list_voices`
+  take `kmr` and `bad`; the subtitle and dubbing tools describe them as spoken and target
+  languages (as the spoken language they must be named). Seven Kurmanji voices are listed; with
+  `language: "bad"` they speak Badini.
+- **Burned-in subtitles.** `vekol_subtitles_create` has `keepMedia`; three new free tools —
+  `vekol_subtitles_burn`, `vekol_subtitles_burn_status`, `vekol_subtitles_burn_download` — make the
+  MP4 and save it into the output folder (17 tools in all). The signed link is never shown to the
+  assistant and is fetched only from the API's own host.
+- The dubbing tool's description and the README say 250 credits per minute (the estimate already
+  did); text-to-speech has no minimum charge.
+
 ## 0.2.2
 
 - Dubbing estimates follow the current price: 250 credits per started minute (was 150), so the

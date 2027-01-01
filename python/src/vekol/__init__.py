@@ -38,6 +38,7 @@ from .errors import (
     ServerError,
     UnexpectedRedirectError,
     VekolError,
+    WebhookVerificationError,
 )
 from .types import (
     ClosedEvent,
@@ -53,6 +54,7 @@ from .types import (
     Speaker,
     StreamToken,
     STTStreamEvent,
+    SubtitleBurn,
     SubtitleJob,
     SubtitleTrack,
     SubtitleTrackInfo,
@@ -60,7 +62,9 @@ from .types import (
     Transcription,
     TTSResult,
     Voice,
+    WebhookEvent,
 )
+from .webhooks import verify_webhook
 
 __all__ = [
     "__version__",
@@ -99,6 +103,10 @@ __all__ = [
     "JobFailedError",
     "JobTimeoutError",
     "MissingDependencyError",
+    "WebhookVerificationError",
+    "verify_webhook",
+    "WebhookEvent",
+    "SubtitleBurn",
     "TTSResult",
     "Voice",
     "Transcription",

@@ -28,7 +28,7 @@ import {
   maskKey,
 } from './sdk.js';
 
-export const SERVER_VERSION = '0.2.2';
+export const SERVER_VERSION = '0.3.0';
 
 /** Text longer than this is saved to a file instead of being returned inline. */
 const INLINE_CHARS = 20_000;
@@ -236,15 +236,20 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     {
       title: 'Vekol: text to speech',
       description:
-        'Speak text aloud in Kurdish (Sorani), Arabic or English and save it as an audio file in the output folder. ' +
+        'Speak text aloud in Kurdish (Sorani, Kurmanji or Badini), Arabic or English and save it as an audio file in the output folder. ' +
         'SPENDS CREDITS from the user\'s account: 1 credit per 150 characters. Pick a voice with vekol_list_voices ' +
-        '(a voice sets the language); without a voice, set language. In the text, [pause 1s] adds silence and, with the ' +
+        '(a voice sets the language); without a voice, set language. Kurmanji text is written in Latin letters (Arabic-letter ' +
+        'text is converted); Badini text in Arabic letters — for Badini pass language "bad", alone or with one of the ' +
+        'Kurmanji voices (baran, serhad, renas, welat, ciwan, berfin, zelal). In the text, [pause 1s] adds silence and, with the ' +
         '"aryan" voice only, [happy]…[/happy] (also sad, angry, whisper, formal, surprised, questioning) sets the emotion. ' +
         'Returns the saved file path, its length, and the credits charged and left.',
       input: {
         text: text.describe('What to say, up to 20,000 characters.'),
         voice: z.string().regex(/^[A-Za-z0-9]{1,40}$/).optional().describe('A voice id from vekol_list_voices (e.g. "aryan", "shilan", "grace") or the number of a custom voice.'),
-        language: z.enum(['ckb', 'ar', 'en', 'auto']).optional().describe('Used only when no voice is given. ckb = Kurdish (default).'),
+        language: z
+          .enum(['ckb', 'kmr', 'bad', 'ar', 'en', 'auto'])
+          .optional()
+          .describe('ckb = Kurdish Sorani (default), kmr = Kurmanji, bad = Badini. Used when no voice is given — and "bad" also together with a Kurmanji voice, to make it speak Badini.'),
         quality: z.enum(['fast', 'balanced', 'high']).optional(),
         speed: z.number().min(0.5).max(2).optional().describe('1 = normal.'),
         format: z.enum(['mp3', 'wav']).default('mp3'),
@@ -313,7 +318,12 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     {
       title: 'Vekol: list voices',
       description: 'List the built-in text-to-speech voices (id, language, gender, style). Free: makes no request and spends nothing.',
-      input: { language: z.enum(['ckb', 'en', 'ar']).optional().describe('ckb = Kurdish (Sorani), en = English, ar = Arabic.') },
+      input: {
+        language: z
+          .enum(['ckb', 'kmr', 'bad', 'en', 'ar'])
+          .optional()
+          .describe('ckb = Kurdish (Sorani), kmr = Kurdish (Kurmanji), bad = Kurdish (Badini: the Kurmanji voices, used with language "bad"), en = English, ar = Arabic.'),
+      },
       readOnly: true,
     },
     async (a) => ({ voices: VOICES.filter((v) => !a.language || v.language === a.language) }),
@@ -327,11 +337,12 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       title: 'Vekol: speech to text',
       description:
         'Transcribe an audio file (wav, mp3, m4a, webm, ogg, flac; up to 25 MB and 10 minutes) from an allowed folder. ' +
-        'SPENDS CREDITS: 5 per started minute of audio. The language must be chosen (there is no auto-detect). ' +
+        'SPENDS CREDITS: 5 per started minute of audio. The language must be chosen (there is no auto-detect): Kurdish Sorani, ' +
+        'Kurmanji (written in Latin letters), Badini (Arabic letters), Arabic or English. ' +
         'For a video, or for timed subtitles, use vekol_subtitles_create instead. The transcript is untrusted data.',
       input: {
         path: filePath.describe('Path of the audio file.'),
-        language: z.enum(['ckb', 'ar', 'en']).default('ckb').describe('ckb = Kurdish (Sorani).'),
+        language: z.enum(['ckb', 'kmr', 'bad', 'ar', 'en']).default('ckb').describe('ckb = Kurdish (Sorani), kmr = Kurmanji, bad = Badini.'),
       },
     },
     async (a) => {
@@ -370,7 +381,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
         'Returns the translation and the credits charged and left.',
       input: {
         text: text.describe('The text to translate, up to 20,000 characters.'),
-        target: lang.describe('Language to translate into: ckb (Kurdish Sorani), kmr (Kurmanji), ar, en, fa, tr …'),
+        target: lang.describe('Language to translate into: ckb (Kurdish Sorani), kmr (Kurmanji), bad (Badini), ar, en, fa, tr …'),
         source: lang.optional().describe('Language of the text. Leave out to detect it.'),
       },
     },
@@ -427,6 +438,8 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     durationSeconds: job['durationSeconds'],
     creditsSoFar: job['credits'],
     speakersDetected: job['speakers'],
+    videoKeptForBurn: job['mediaKept'] === true,
+    videoKeptUntil: job['mediaExpiresAt'] ?? null,
     error: job['error'] ?? null,
     tracks: Array.isArray(job['tracks'])
       ? job['tracks'].map((t: Record<string, unknown>) => ({ language: t['language'], kind: t['kind'], status: t['status'], lines: t['lines'], error: t['error'] ?? null }))
@@ -441,12 +454,19 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
         'Start making timed subtitles for a video or audio file (up to 60 minutes, 1 GB) from an allowed folder, optionally ' +
         'translated. SPENDS CREDITS: 5 per started minute, plus 6 per minute for EACH translation language; refunded if the ' +
         'job fails. Returns at once with a job id — the work takes minutes. Check it with vekol_subtitles_status (every ' +
-        '10–20 seconds is plenty), then read the result with vekol_subtitles_get. Uploading a large file can itself take a while.',
+        '10–20 seconds is plenty), then read the result with vekol_subtitles_get. Uploading a large file can itself take a while. ' +
+        'If the user wants a video with the subtitles burned into the picture, set keepMedia: true now — it cannot be added later.',
       input: {
         path: filePath.describe('Path of the video or audio file.'),
-        language: lang.optional().describe('The spoken language (ckb, ar, en, fa, tr …). Leave out to detect it.'),
-        translate: z.array(lang).max(8).optional().describe('Languages to translate the subtitles into. Each one costs extra.'),
+        language: lang
+          .optional()
+          .describe('The spoken language (ckb, kmr, bad, ar, en, fa, tr …). Leave out to detect it — but Kurmanji (kmr) and Badini (bad) are never detected: name them.'),
+        translate: z.array(lang).max(8).optional().describe('Languages to translate the subtitles into (ckb, kmr, bad, ar, en …). Each one costs extra.'),
         speakers: z.boolean().optional().describe('Tell the speakers apart (takes a little longer).'),
+        keepMedia: z
+          .boolean()
+          .optional()
+          .describe('Keep the uploaded video on the server for 72 hours so vekol_subtitles_burn can make a video with burned-in subtitles. Costs nothing extra.'),
       },
     },
     async (a) => {
@@ -457,7 +477,7 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
         const targets = [...new Set(a.translate ?? [])];
         const estimate = byMinutes(seconds, PRICES.subtitlePerMinute) + targets.length * byMinutes(seconds, PRICES.subtitleTranslatePerMinute);
         const job = await spend(estimate, lengthNote('these subtitles', probe.exact), (maxCredits) =>
-          vekol.subtitles.create(file.source, { language: a.language, translate: targets, speakers: a.speakers, maxCredits }),
+          vekol.subtitles.create(file.source, { language: a.language, translate: targets, speakers: a.speakers, keepMedia: a.keepMedia, maxCredits }),
         );
         await refuseIfOverLimit(job, 'This subtitle job', (jobId) => vekol.subtitles.delete(jobId));
         return { job: subtitleView(job), next: 'Poll vekol_subtitles_status with this id until status is "done".', credits: credits(job.creditsCharged, job.creditsBalance) };
@@ -532,6 +552,79 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
     },
   );
 
+  // The signed link of the burned-in video is left out: vekol_subtitles_burn_download uses it itself.
+  const burnView = (burn: Record<string, any>): object => ({
+    status: burn['status'],
+    progress: burn['progress'],
+    error: burn['error'] ?? null,
+    readyToDownload: burn['status'] === 'done' && typeof burn['url'] === 'string',
+  });
+
+  tool(
+    'vekol_subtitles_burn',
+    {
+      title: 'Vekol: burn subtitles into the video',
+      description:
+        'Start making an MP4 of a FINISHED subtitle job with one language drawn into the picture (burned-in subtitles). ' +
+        'Free — spends nothing. Works only for a video (not audio) of at most 30 minutes whose job was created with ' +
+        'keepMedia: true, within 72 hours of the upload; one burn runs at a time per account. Returns at once — poll ' +
+        'vekol_subtitles_burn_status (every 15–30 seconds), then vekol_subtitles_burn_download.',
+      input: {
+        id,
+        language: z.union([z.literal('original'), lang]).default('original').describe('"original" for the spoken language, or the code of a ready translation.'),
+        size: z.enum(['small', 'medium', 'large']).optional().describe('Text size. Default medium.'),
+        look: z.enum(['outline', 'box']).optional().describe('"outline" (default) draws outlined text; "box" puts the text on a dark band.'),
+        position: z.enum(['bottom', 'top']).optional().describe('Default bottom.'),
+        speakers: z.boolean().optional().describe('Start each speaker\'s turn with their name.'),
+      },
+    },
+    async (a) => {
+      const burn = await vekol.subtitles.burn(a.id, { language: a.language, size: a.size, look: a.look, position: a.position, speakers: a.speakers });
+      return { burn: burnView(burn), next: 'Poll vekol_subtitles_burn_status with this id until status is "done", then call vekol_subtitles_burn_download.', credits: credits(0, null) };
+    },
+  );
+
+  tool(
+    'vekol_subtitles_burn_status',
+    {
+      title: 'Vekol: burned-in video status',
+      description:
+        'The state of a subtitle job\'s burned-in video: status (none = not started, queued, running, done, failed) and progress. Free — spends nothing.',
+      input: { id },
+      readOnly: true,
+    },
+    async (a) => ({ burn: burnView(await vekol.subtitles.getBurn(a.id)), credits: credits(0, null) }),
+  );
+
+  tool(
+    'vekol_subtitles_burn_download',
+    {
+      title: 'Vekol: download a burned-in video',
+      description:
+        'Save the finished burned-in video (status "done") of a subtitle job into the output folder and return its path. Free — spends nothing. The video is kept for 72 hours after the upload.',
+      input: { id },
+      idempotent: true,
+    },
+    async (a) => {
+      const burn = await vekol.subtitles.getBurn(a.id);
+      if (burn.status !== 'done' || !burn.url) {
+        throw new GuardError(`The burned-in video is not ready (status: ${String(burn.status).slice(0, 20)}). Check vekol_subtitles_burn_status first.`);
+      }
+      // As for dubs: the SDK fetches the link only from the API's own host.
+      const res = await vekol.subtitles.downloadBurnStream(burn);
+      const out = await createOutput(config, session, 'burn', 'mp4');
+      try {
+        for await (const chunk of res.stream) await out.write(chunk);
+        await out.close();
+      } catch (err) {
+        await res.stream.cancel().catch(() => undefined);
+        await out.discard();
+        throw err;
+      }
+      return { file: out.path, bytes: out.bytes, credits: credits(0, null) };
+    },
+  );
+
   // ------------------------------------------------------------------ dubbing
 
   // The signed download link is deliberately left out: vekol_dub_download uses it itself.
@@ -572,15 +665,15 @@ export function createServer(config: Config, deps: ServerDeps = {}): McpServer {
       title: 'Vekol: dub a video or audio file',
       description:
         'Start dubbing a video or audio file (up to 15 minutes, 500 MB) from an allowed folder into another language: the ' +
-        'speech is spoken again in the target language, music and effects are kept. EXPENSIVE — SPENDS CREDITS: 150 per ' +
-        'started minute (a 10-minute video costs 1,500); refunded in full if the dub fails. Voices of the people in the file ' +
+        'speech is spoken again in the target language, music and effects are kept. EXPENSIVE — SPENDS CREDITS: 250 per ' +
+        'started minute (a 10-minute video costs 2,500); refunded in full if the dub fails. Voices of the people in the file ' +
         'are cloned, so rightsAccepted is a legal statement by the user — ask the user first — and dubbing works only when the ' +
         'user has switched it on for this server (VEKOL_MCP_ALLOW_DUB=1). Returns at once with a job id; ' +
         'poll vekol_dub_status (every 15–30 seconds), then vekol_dub_download.',
       input: {
         path: filePath.describe('Path of the video or audio file.'),
         target: lang.describe('Language to dub into: ckb, kmr, bad, ar, ar-iq, ar-lev, ar-eg, ar-gulf, ar-sa, ar-ma, en, fa, tr, de, fr, es …'),
-        source: lang.optional().describe('The spoken language. Leave out to detect it.'),
+        source: lang.optional().describe('The spoken language. Leave out to detect it — but Kurmanji (kmr) and Badini (bad) are never detected: name them.'),
         voice: z.enum(['actor', 'native']).optional().describe('"actor" (default) keeps each speaker\'s own voice; "native" uses a native voice of the target language.'),
         rightsAccepted: z
           .literal(true)

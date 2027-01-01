@@ -230,8 +230,14 @@ test('live STT in a browser needs a token; without any WebSocket the error says 
 
 test('live STT: parameters are checked; wss is required off localhost', async () => {
   await assert.rejects(() => client().stt.stream({ silenceMs: 100 }), /300 to 2000/);
-  await assert.rejects(() => client().stt.stream({ language: 'fr' }), /ckb, ar or en/);
+  await assert.rejects(() => client().stt.stream({ language: 'fr' }), /ckb, kmr, bad, ar or en/);
   const remote = new Vekol({ apiKey: KEY, baseURL: 'https://api.vekol.krd', WebSocket: class { constructor(url, o) { this.url = url; this.o = o; } addEventListener() {} } });
   const s = await remote.stt.stream();
   assert.ok(s); // built a wss:// address without connecting anywhere (fake socket)
+  // Kurmanji and Badini are live languages too; they go into the address like the others.
+  const urls = [];
+  const fake = new Vekol({ apiKey: KEY, baseURL: 'https://api.vekol.krd', WebSocket: class { constructor(url) { urls.push(url); } addEventListener() {} } });
+  await fake.stt.stream({ language: 'kmr' });
+  await fake.stt.stream({ language: 'bad' });
+  assert.deepEqual(urls, ['wss://api.vekol.krd/v1/stt/stream?language=kmr', 'wss://api.vekol.krd/v1/stt/stream?language=bad']);
 });

@@ -19,7 +19,7 @@ new one — do not wait for our answer.
   only, for tests).
 - Redirects are refused on every request (`redirect: 'error'`), so the header cannot be carried
   to another host.
-- Result files (`dub.download`) are fetched only from the API's own host, or a host you named
+- Result files (`dub.download`, `subtitles.downloadBurn`) are fetched only from the API's own host, or a host you named
   in `downloadHosts`; over https (plain http only when the base URL itself is a local test
   server); never with credentials in the link. The `Authorization` header goes to the API's
   own origin only.
@@ -31,6 +31,9 @@ new one — do not wait for our answer.
   object with a known `type` and fields of the right kinds, or it is dropped.
 - Every call that spends credits carries an idempotency key, so an automatic retry can never
   be charged twice.
+- Webhook signatures are checked with Web Crypto (`crypto.subtle.verify`, constant time), the
+  time stamp is part of what is signed, and requests outside the tolerance are refused. The
+  signing secret never appears in an error.
 - No `eval`, no `Function`, no dependencies at run time.
 
 ## What stays your job

@@ -18,6 +18,9 @@ a new one.
 - TLS verification cannot be switched off. Redirects are never followed.
 - Result files are fetched without the key, only from the API's own host unless you allow another.
 - For browsers, use `client.stt.create_stream_token()` on your server; never ship the key.
+- Webhook signatures are compared in constant time (`hmac.compare_digest`), the time stamp is part
+  of what is signed, and requests outside the tolerance are refused. The signing secret never
+  appears in an error.
 
 ## Supported versions
 

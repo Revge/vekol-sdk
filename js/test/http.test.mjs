@@ -572,9 +572,36 @@ test('voices: design a voice; the built-in list', async () => {
   });
   const voice = await client().voices.create({ name: 'Narrator', gender: 'female', pitch: 'low' });
   assert.deepEqual(voice, { id: 42, name: 'Narrator', type: 'design', replayed: false, creditsCharged: 20, creditsBalance: 80 });
-  assert.equal(VOICES.length, 53);
+  assert.equal(VOICES.length, 67);
   assert.equal(client().voices.list({ language: 'ckb' }).length, 13);
-  assert.equal(new Set(VOICES.map((v) => v.id)).size, 53);
+  // The seven Kurmanji voices are listed a second time as the Badini voices (language: 'bad').
+  const kurmanji = ['baran', 'serhad', 'renas', 'welat', 'ciwan', 'berfin', 'zelal'];
+  assert.deepEqual(client().voices.list({ language: 'kmr' }).map((v) => v.id), kurmanji);
+  assert.deepEqual(client().voices.list({ language: 'bad' }).map((v) => v.id), kurmanji);
+  assert.deepEqual(client().voices.list({ language: 'kmr' }).filter((v) => v.gender === 'female').map((v) => v.id), ['berfin', 'zelal']);
+  assert.equal(new Set(VOICES.map((v) => v.id)).size, 60);
+  assert.equal(new Set(VOICES.map((v) => `${v.language}:${v.id}`)).size, 67);
+});
+
+test('Kurmanji and Badini: text-to-speech and speech-to-text send the language as given', async () => {
+  const tts = [];
+  route('POST /v1/tts', ({ res, body }) => {
+    tts.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'audio/wav' }).end('RIFF');
+  });
+  const stt = [];
+  route('POST /v1/stt', ({ body, json }) => {
+    stt.push(body.toString('latin1'));
+    json(200, ok({ text: 'Silav', durationMs: 1 }));
+  });
+  const c = client();
+  await c.tts.create({ text: 'Silav, tu çawa yî?', language: 'kmr' });
+  await c.tts.create({ text: 'سلاڤ', voice: 'baran', language: 'bad' });
+  assert.deepEqual(tts, [{ text: 'Silav, tu çawa yî?', language: 'kmr' }, { text: 'سلاڤ', voice: 'baran', language: 'bad' }]);
+  await c.stt.transcribe(new Uint8Array([1, 2, 3]), { filename: 'a.wav', language: 'kmr' });
+  await c.stt.transcribe(new Uint8Array([1, 2, 3]), { filename: 'a.wav', language: 'bad' });
+  assert.match(stt[0], /name="language"\r\n\r\nkmr/);
+  assert.match(stt[1], /name="language"\r\n\r\nbad/);
 });
 
 test('maxCredits: every paid call carries X-Vekol-Max-Credits; free calls and reads never do', async () => {

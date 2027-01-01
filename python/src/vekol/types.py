@@ -17,6 +17,7 @@ __all__ = [
     "Cue",
     "Speaker",
     "SubtitleTrack",
+    "SubtitleBurn",
     "DubJob",
     "DubLine",
     "DubLines",
@@ -27,6 +28,7 @@ __all__ = [
     "ErrorEvent",
     "ClosedEvent",
     "STTStreamEvent",
+    "WebhookEvent",
 ]
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -172,6 +174,10 @@ class SubtitleJob:
     error: Optional[str] = None
     created_at: Optional[str] = None
     finished_at: Optional[str] = None
+    #: True while the uploaded video is kept (the project was started with ``keep_media=True``).
+    media_kept: bool = False
+    #: When the kept video is deleted (72 hours after the upload).
+    media_expires_at: Optional[str] = None
     tracks: List[SubtitleTrackInfo] = field(default_factory=list)
     credits_charged: Optional[int] = None
     credits_balance: Optional[int] = None
@@ -210,6 +216,8 @@ class SubtitleJob:
             error=_opt_s(d.get("error")),
             created_at=_opt_s(d.get("createdAt")),
             finished_at=_opt_s(d.get("finishedAt")),
+            media_kept=d.get("mediaKept") is True,
+            media_expires_at=_opt_s(d.get("mediaExpiresAt")),
             tracks=tracks,
             credits_charged=charged,
             credits_balance=balance,
@@ -259,6 +267,36 @@ class SubtitleTrack:
             Speaker(id=_i(_obj(s).get("id")), name=_s(_obj(s).get("name"))) for s in _list(d.get("speakers"))
         ]
         return cls(language=_s(d.get("language")), kind=_s(d.get("kind")), speakers=speakers, cues=cues)
+
+
+@dataclass
+class SubtitleBurn:
+    """The burned-in video of a subtitle project (at most one at a time)."""
+
+    #: ``none`` (no burn was started) | ``queued`` | ``running`` | ``done`` | ``failed``.
+    status: str
+    progress: int = 0
+    #: Signed, short-lived link of the MP4, once ``status`` is ``done``. Hidden from ``repr`` (it is a credential).
+    url: Optional[str] = field(default=None, repr=False)
+    error: Optional[str] = None
+    #: The track that was drawn — only present on webhook events.
+    language: Optional[str] = None
+    #: True when the server answered from a stored result (same ``Idempotency-Key``).
+    replayed: bool = False
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def _from(cls, data: Any, replayed: bool = False) -> "SubtitleBurn":
+        d = _obj(data)
+        return cls(
+            status=_s(d.get("status")),
+            progress=_i(d.get("progress")),
+            url=_opt_s(d.get("url")),
+            error=_opt_s(d.get("error")),
+            language=_opt_s(d.get("language")),
+            replayed=replayed,
+            raw=d,
+        )
 
 
 # -------------------------------------------------------------------- dubbing
@@ -421,3 +459,47 @@ class ClosedEvent:
 
 
 STTStreamEvent = Union[ReadyEvent, PartialEvent, FinalEvent, CreditsEvent, ErrorEvent, ClosedEvent]
+
+
+# ------------------------------------------------------------------- webhooks
+
+
+@dataclass
+class WebhookEvent:
+    """An event Vekol POSTed to your webhook address (returned by ``verify_webhook``).
+
+    ``type`` is one of ``webhook.test``, ``subtitles.completed``, ``subtitles.failed``,
+    ``subtitles.translation.completed``, ``subtitles.translation.failed``,
+    ``subtitles.burn.completed``, ``subtitles.burn.failed``, ``dub.completed``,
+    ``dub.failed`` (or a newer one this SDK version does not know yet). ``data`` is the job
+    exactly as its GET call returns it; the properties below give it typed.
+    """
+
+    #: ``evt_…`` — the same for every delivery attempt of this event.
+    id: str
+    type: str
+    #: ISO 8601.
+    created_at: str
+    data: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def subtitle_job(self) -> Optional[SubtitleJob]:
+        """The subtitle project, for every ``subtitles.*`` event."""
+        return SubtitleJob._from(self.data) if self.type.startswith("subtitles.") else None
+
+    @property
+    def dub_job(self) -> Optional[DubJob]:
+        """The dub, for ``dub.*`` events."""
+        return DubJob._from(self.data) if self.type.startswith("dub.") else None
+
+    @property
+    def translation(self) -> Optional[str]:
+        """The language of the translation, for ``subtitles.translation.*`` events."""
+        return _opt_s(self.data.get("translation")) if self.type.startswith("subtitles.translation.") else None
+
+    @property
+    def burn(self) -> Optional[SubtitleBurn]:
+        """The burned-in video (with its ``language``), for ``subtitles.burn.*`` events."""
+        if not self.type.startswith("subtitles.burn.") or not isinstance(self.data.get("burn"), Mapping):
+            return None
+        return SubtitleBurn._from(self.data["burn"])

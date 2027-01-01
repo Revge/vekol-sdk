@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+- **Kurmanji and Badini.** `kmr` and `bad` are accepted as `language` in text-to-speech,
+  `stt.transcribe` and live speech-to-text (`stt.stream`), and documented as spoken and target
+  languages for subtitles and dubbing. The built-in voice list has the seven Kurmanji voices
+  (`baran`, `serhad`, `renas`, `welat`, `ciwan`, `berfin`, `zelal`), listed again under `bad`:
+  with `language: 'bad'` they speak Badini. `BuiltInVoice['language']` is now
+  `'ckb' | 'kmr' | 'bad' | 'en' | 'ar'`, and a voice id can appear under two languages.
+- **Burned-in subtitles.** `subtitles.create(file, { keepMedia: true })` keeps the upload for 72
+  hours (`mediaKept`, `mediaExpiresAt` on the project); `subtitles.burn()`, `getBurn()`,
+  `waitBurn()`, `downloadBurn()` and `downloadBurnStream()` make and fetch the MP4. Free.
+- **Webhooks.** `verifyWebhook(body, signature, secret, { toleranceSeconds })` checks the
+  `X-Vekol-Signature` of a webhook request (Web Crypto, no client or key needed) and returns the
+  typed `WebhookEvent`; `WebhookVerificationError` when it does not pass.
+- Descriptions: OCR 3 credits (6 above 2 megapixels), a designed voice 20 credits.
+
 ## 0.2.2
 
 - The dubbing description shows the current price: 250 credits per started minute through the

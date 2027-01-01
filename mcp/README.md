@@ -71,17 +71,20 @@ Give the server a key of its own with only the scopes you need, so you can revok
 
 | tool | what it does | credits |
 |---|---|---|
-| `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder | 1 per 150 characters (at least 2) |
+| `vekol_text_to_speech` | Text → an mp3 or wav file in the output folder (Sorani, Kurmanji, Badini, Arabic, English) | 1 per 150 characters |
 | `vekol_list_voices` | The built-in voices (id, language, gender, style) | free |
-| `vekol_speech_to_text` | Audio file → text (wav, mp3, m4a, webm, ogg, flac; ≤ 25 MB, ≤ 10 min) | 5 per started minute |
+| `vekol_speech_to_text` | Audio file → text (wav, mp3, m4a, webm, ogg, flac; ≤ 25 MB, ≤ 10 min); Sorani, Kurmanji, Badini, Arabic or English | 5 per started minute |
 | `vekol_translate` | Translate text | 1 per 150 characters (at least 2) |
 | `vekol_check_spelling` | Correct Kurdish spelling | 1 per 200 characters (at least 2) |
 | `vekol_check_grammar` | Correct Kurdish grammar | 1 per 200 characters (at least 2) |
 | `vekol_ocr` | Image → text (png, jpg, webp, heic, tiff; ≤ 15 MB) | 3 (6 above 2 megapixels) |
-| `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations | 5 per minute + 6 per minute per translation |
+| `vekol_subtitles_create` | Start timed subtitles for a video/audio file (≤ 60 min, ≤ 1 GB), with optional translations; `keepMedia: true` keeps the video 72 hours for a burned-in video | 5 per minute + 6 per minute per translation |
 | `vekol_subtitles_status` | Progress of a subtitle job | free |
 | `vekol_subtitles_get` | Read a finished track as srt, vtt, txt or json (inline when short, else saved) | free |
 | `vekol_subtitles_translate` | Add a language to a finished job | 6 per minute |
+| `vekol_subtitles_burn` | Start an MP4 with one language burned into the picture (video ≤ 30 min, job created with `keepMedia: true`) | free |
+| `vekol_subtitles_burn_status` | Progress of the burned-in video | free |
+| `vekol_subtitles_burn_download` | Save the finished burned-in video into the output folder | free |
 | `vekol_dub_create` | Start dubbing a video/audio file (≤ 15 min, ≤ 500 MB) into another language | 250 per minute |
 | `vekol_dub_status` | Progress of a dub | free |
 | `vekol_dub_download` | Save the finished dub into the output folder | free |
@@ -92,10 +95,16 @@ for a very large file, which some clients may time out on. Failed jobs are refun
 
 Every result includes `credits: { charged, balance, sessionSpent, sessionLimit }`.
 
+**Languages.** Kurdish comes in three written forms here: Sorani (`ckb`), Kurmanji (`kmr`, Latin
+letters) and Badini (`bad`, Arabic letters). All three work for speech, transcription, subtitles
+and dubbing. When Kurmanji or Badini is the *spoken* language of a recording it must be named —
+detection does not find them. For Badini speech, `vekol_text_to_speech` takes `language: "bad"`,
+alone or with one of the Kurmanji voices.
+
 **Dubbing and rights.** Dubbing clones the voices of the real people in a recording. It is
 **off** until you set `VEKOL_MCP_ALLOW_DUB=1` in the server's environment — a switch only you can
-reach; an assistant cannot. With the default limits a dub of more than 3 minutes is also above
-the per-call limit (150 credits per minute), so raise `VEKOL_MCP_MAX_CREDITS_PER_CALL` if you
+reach; an assistant cannot. With the default limits a dub of more than 2 minutes is also above
+the per-call limit (250 credits per minute), so raise `VEKOL_MCP_MAX_CREDITS_PER_CALL` if you
 want longer ones. Each `vekol_dub_create` call additionally needs `rightsAccepted: true`: a
 legal statement that you hold the rights to the content and to the voices in it, and allow those
 voices to be cloned for the dub. The tool tells the assistant to ask you before setting it — but
@@ -161,7 +170,7 @@ you should still read what an assistant proposes to do after it has processed me
 people you do not trust.
 
 **Network.** The server talks to `https://api.vekol.krd` only. Redirects are refused. A finished
-dub is downloaded only from that same host — a link in an answer that points anywhere else is
+dub or burned-in video is downloaded only from that same host — a link in an answer that points anywhere else is
 refused — and the link is not shown to the assistant. Tool calls do not wait for minutes: an
 engine that is still starting is reported at once.
 

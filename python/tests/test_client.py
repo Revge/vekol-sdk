@@ -785,6 +785,175 @@ def test_dub_download_errors(stub, stub2, client, tmp_path):
     assert not out.exists() and not (tmp_path / "x.mp4.part").exists()
 
 
+# ------------------------------------------------------------- burned-in subtitles
+
+
+def _burn(status="queued", **extra):
+    return {"status": status, "progress": 0, "url": None, "error": None, **extra}
+
+
+def test_subtitles_keep_media(stub, client):
+    stub.on("POST", "/v1/subtitles", ok(_job(mediaKept=True, mediaExpiresAt="2027-01-04T10:00:00Z"), status=202, headers=CREDITS))
+    job = client.subtitles.create(b"\0" * 64, filename="film.mp4", language="kmr", translate=["bad"], keep_media=True)
+    assert (job.media_kept, job.media_expires_at) == (True, "2027-01-04T10:00:00Z")
+    body = stub.requests[0].body
+    assert b'name="keepMedia"\r\n\r\ntrue' in body and b'name="language"\r\n\r\nkmr' in body and b'name="translate"\r\n\r\nbad' in body
+    client.subtitles.create(b"\0" * 64, filename="film.mp4")
+    assert b"keepMedia" not in stub.requests[1].body
+    client.subtitles.create(upload_id="abc123", keep_media=True)
+    assert stub.requests[2].json() == {"uploadId": "abc123", "keepMedia": True}
+    client.subtitles.create(upload_id="abc123")
+    assert stub.requests[3].json() == {"uploadId": "abc123"}
+    plain = vekol.SubtitleJob._from(_job())  # an older server: the fields are simply absent
+    assert (plain.media_kept, plain.media_expires_at) == (False, None)
+
+
+def test_burn_start_is_free_keyed_and_checked(stub, client):
+    stub.on("POST", "/v1/subtitles/sub_1/burn", [fail(502, "gateway"), ok(_burn(), status=202, headers={"Idempotent-Replayed": "true"}), ok(_burn(), status=202)])
+    burn = client.subtitles.burn("sub_1", "ckb", size="large", look="box", position="top", speakers=True)
+    assert isinstance(burn, vekol.SubtitleBurn)
+    assert (burn.status, burn.progress, burn.url, burn.error, burn.replayed) == ("queued", 0, None, None, True)
+    first, second = stub.hits("POST", "/v1/subtitles/sub_1/burn")
+    assert first.json() == {"language": "ckb", "size": "large", "look": "box", "position": "top", "speakers": True}
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"]  # the 502 was retried under one key
+    assert "x-vekol-max-credits" not in first.headers  # free: no spending limit is sent
+    client.subtitles.burn("sub_1", idempotency_key="burn:order-42")
+    last = stub.hits("POST", "/v1/subtitles/sub_1/burn")[-1]
+    assert last.json() == {"language": "original"} and last.headers["idempotency-key"] == "burn:order-42"
+
+    sent = len(stub.requests)
+    for kwargs in ({"size": "huge"}, {"look": "shadow"}, {"position": "middle"}):
+        with pytest.raises(ValueError, match=next(iter(kwargs))):
+            client.subtitles.burn("sub_1", "ckb", **kwargs)
+    with pytest.raises(ValueError, match="language"):
+        client.subtitles.burn("sub_1", "")
+    with pytest.raises(ValueError):
+        client.subtitles.burn("..", "ckb")
+    with pytest.raises(ValueError):
+        client.subtitles.burn("sub_1", "ckb", idempotency_key="short")
+    assert len(stub.requests) == sent
+
+
+def test_burn_refusals_keep_their_classes(stub, client):
+    stub.on("POST", "/v1/subtitles/nomedia/burn", fail(400, "This project was not started with keepMedia"))
+    stub.on("POST", "/v1/subtitles/busy/burn", fail(429, "A burn is already running", headers={"Retry-After": "600"}))
+    with pytest.raises(vekol.BadRequestError, match="keepMedia"):
+        client.subtitles.burn("nomedia", "ckb")
+    with pytest.raises(vekol.RateLimitError) as info:
+        client.subtitles.burn("busy", "ckb")
+    assert info.value.retry_after == 600 and info.value.idempotency_key
+    assert len(stub.requests) == 2  # neither was retried
+
+
+def test_burn_status_and_wait(stub, client):
+    link = f"{stub.url}/api/subtitles/sub_1/burn/file?token=SIGNEDSECRET"
+    stub.on("GET", "/v1/subtitles/sub_1/burn", [ok(_burn()), ok(_burn("running", progress=55)), ok(_burn("done", progress=100, url=link))])
+    first = client.subtitles.get_burn("sub_1")
+    assert (first.status, first.replayed) == ("queued", False)
+    assert "idempotency-key" not in stub.requests[0].headers
+    seen = []
+    done = client.subtitles.wait_burn("sub_1", poll_interval=0.01, on_update=lambda b: seen.append(b.progress))
+    assert seen == [55, 100] and done.status == "done" and done.url == link
+    assert "SIGNEDSECRET" not in repr(done)  # the signed link is a credential
+
+    stub.on("GET", "/v1/subtitles/sub_2/burn", ok(_burn("failed", error="The video could not be encoded")))
+    with pytest.raises(vekol.JobFailedError, match="burned-in video failed: The video could not be encoded") as info:
+        client.subtitles.wait_burn("sub_2")
+    assert info.value.job.status == "failed"
+
+    stub.on("GET", "/v1/subtitles/sub_3/burn", ok(_burn("none")))
+    with pytest.raises(vekol.VekolError, match="No burned-in video was started"):
+        client.subtitles.wait_burn("sub_3")
+    assert len(stub.hits("GET", "/v1/subtitles/sub_3/burn")) == 1
+
+    stub.on("GET", "/v1/subtitles/sub_4/burn", ok(_burn("running", progress=10)))
+    with pytest.raises(vekol.JobTimeoutError) as timeout:
+        client.subtitles.wait_burn("sub_4", timeout=0.1, poll_interval=0.02)
+    assert timeout.value.job.progress == 10
+
+
+def test_burn_download_streams_to_disk_without_the_key(stub, client, tmp_path):
+    payload = b"\x00\x00\x00 ftypisom" + b"b" * 100_000
+    stub.on("GET", "/v1/subtitles/sub_1/burn", ok(_burn("done", progress=100, url=f"{stub.url}/api/subtitles/sub_1/burn/file?token=SIGNEDSECRET")))
+    stub.on("GET", "/api/subtitles/sub_1/burn/file", (200, {"Content-Type": "video/mp4"}, payload))
+    out = tmp_path / "burned.mp4"
+    assert client.subtitles.download_burn("sub_1", out) == str(out)
+    assert out.read_bytes() == payload and not (tmp_path / "burned.mp4.part").exists()
+    file_req = stub.hits("GET", "/api/subtitles/sub_1/burn/file")[0]
+    assert "authorization" not in file_req.headers and "idempotency-key" not in file_req.headers
+    assert file_req.query == {"token": "SIGNEDSECRET"}
+    assert client.subtitles.download_burn(vekol.SubtitleJob._from(_job("done")), out) == str(out)  # a job works as well as its id
+    with pytest.raises(FileExistsError):
+        client.subtitles.download_burn("sub_1", out, overwrite=False)
+
+    stub.on("GET", "/v1/subtitles/sub_1/burn", ok(_burn("running", progress=40)))
+    with pytest.raises(vekol.VekolError, match="no burned-in video"):
+        client.subtitles.download_burn("sub_1", tmp_path / "early.mp4")
+    assert not (tmp_path / "early.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/api/subtitles/sub_1/burn/file?token=t",
+        "http://localhost:{port}/api/subtitles/sub_1/burn/file?token=t",  # a different host name than base_url's
+        "https://user:pw@127.0.0.1/file",
+        "file:///etc/passwd",
+        "//127.0.0.1/file",
+        "/api/subtitles/sub_1/burn/file?token=t",
+    ],
+)
+def test_burn_download_refuses_unexpected_links(stub, stub2, client, tmp_path, url):
+    stub2.on("GET", "/api/subtitles/sub_1/burn/file", (200, {}, b"evil"))
+    stub.on("GET", "/v1/subtitles/sub_1/burn", ok(_burn("done", progress=100, url=url.format(port=stub2.port))))
+    out = tmp_path / "x.mp4"
+    with pytest.raises(vekol.VekolError, match="Refusing"):
+        client.subtitles.download_burn("sub_1", out)
+    assert stub2.requests == [] and not out.exists()
+
+
+def test_async_burn_end_to_end(stub, tmp_path):
+    stub.on("POST", "/v1/subtitles/sub_1/burn", ok(_burn(), status=202))
+    stub.on("GET", "/v1/subtitles/sub_1/burn", [ok(_burn("running", progress=30)), ok(_burn("done", progress=100, url=f"{stub.url}/api/subtitles/sub_1/burn/file?token=T"))])
+    stub.on("GET", "/api/subtitles/sub_1/burn/file", (200, {}, b"burned"))
+
+    async def run():
+        async with make_async_client(stub) as c:
+            assert (await c.subtitles.burn("sub_1", "kmr", look="box")).status == "queued"
+            assert stub.requests[0].json() == {"language": "kmr", "look": "box"}
+            assert (await c.subtitles.wait_burn("sub_1", poll_interval=0.01)).status == "done"
+            path = await c.subtitles.download_burn("sub_1", tmp_path / "b.mp4")
+            assert Path(path).read_bytes() == b"burned"
+            assert "authorization" not in stub.hits("GET", "/api/subtitles/sub_1/burn/file")[0].headers
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ Kurmanji and Badini
+
+
+def test_kurmanji_and_badini_language_codes_are_sent_as_given(stub, client):
+    stub.on("POST", "/v1/tts", (200, {"Content-Type": "audio/wav"}, b"RIFF"))
+    stub.on("POST", "/v1/stt", ok({"text": "Silav", "durationMs": 1}))
+    stub.on("POST", "/v1/dub", ok({"id": "dub_1", "status": "queued", "sourceLanguage": "bad", "targetLanguage": "kmr"}, status=201))
+    client.tts.create("Silav, tu çawa yî?", language="kmr")
+    client.tts.create("سلاڤ", voice="baran", language="bad")
+    assert [r.json() for r in stub.hits("POST", "/v1/tts")] == [
+        {"text": "Silav, tu çawa yî?", "language": "kmr"},
+        {"text": "سلاڤ", "voice": "baran", "language": "bad"},
+    ]
+    client.stt.transcribe(b"RIFF", language="kmr")
+    client.stt.transcribe(b"RIFF", language="bad")
+    bodies = [r.body for r in stub.hits("POST", "/v1/stt")]
+    assert b'name="language"\r\n\r\nkmr' in bodies[0] and b'name="language"\r\n\r\nbad' in bodies[1]
+    job = client.dub.create(b"x", filename="a.mp4", source="bad", target="kmr", rights_accepted=True)
+    assert (job.source_language, job.target_language) == ("bad", "kmr")
+    body = stub.hits("POST", "/v1/dub")[0].body
+    assert b'name="source"\r\n\r\nbad' in body and b'name="target"\r\n\r\nkmr' in body
+    for lang in ("kmr", "bad"):
+        assert f"language={lang}" in client.stt.stream(language=lang)._url
+
+
 # ----------------------------------------------------------------------- file inputs
 
 

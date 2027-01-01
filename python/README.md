@@ -63,7 +63,7 @@ server answered from a stored result instead of doing the work again (see [Retri
 ```python
 speech = client.tts.create(
     "[happy]سڵاو، بەخێربێیت[/happy] [pause 1s] چۆنیت؟",
-    voice="aryan",        # a named voice, or a custom voice id; or use language="ckb" | "ar" | "en" | "auto"
+    voice="aryan",        # a named voice, or a custom voice id; or use language="ckb" | "kmr" | "bad" | "ar" | "en" | "auto"
     quality="balanced",   # fast | balanced | high
     speed=1.0,            # 0.5 – 2.0
 )
@@ -71,6 +71,18 @@ speech.audio          # bytes (WAV); bytes(speech) works too
 speech.content_type   # "audio/wav"
 speech.duration_ms    # synthesis time reported by the server
 speech.save("out.wav")
+```
+
+1 credit per 150 characters, up to 20,000 characters.
+
+**Kurmanji and Badini.** `language="kmr"` is Kurmanji, written in Latin letters (text typed in
+Arabic letters is converted for you); `language="bad"` is Badini, written in Arabic letters. Seven
+voices speak both — `baran`, `serhad`, `renas`, `welat`, `ciwan`, `berfin`, `zelal`. On their own
+they speak Kurmanji; with `language="bad"` they speak Badini:
+
+```python
+client.tts.create("Silav, tu çawa yî?", voice="berfin")                # Kurmanji
+client.tts.create("سلاڤ، تو چەوانی؟", voice="baran", language="bad")    # Badini
 ```
 
 ### Streaming
@@ -95,7 +107,7 @@ charge — the SDK raises `APIConnectionError` and does not retry.
 ### Custom voices
 
 ```python
-voice = client.voices.create("Narrator", gender="female", age="young adult", pitch="medium")
+voice = client.voices.create("Narrator", gender="female", age="young adult", pitch="medium")   # 20 credits, once
 client.tts.create("سڵاو", voice=voice.id).save("narrator.wav")
 ```
 
@@ -107,6 +119,10 @@ print(result.text)
 
 draft = client.stt.realtime(pcm_or_wav_bytes)   # POST /v1/stt/realtime: fast, free draft of a short clip
 ```
+
+`language` is `ckb` (Sorani, default), `kmr` (Kurmanji — the text comes back in Latin letters),
+`bad` (Badini — Arabic letters), `ar` or `en`. Nothing is detected for you: Kurmanji and Badini in
+particular must be chosen, here and in live sessions. 5 credits per started minute.
 
 ### Live speech to text (WebSocket)
 
@@ -187,6 +203,37 @@ Files above about 90 MB are uploaded in 8 MB pieces automatically (`chunked=True
 `wait()` raises `JobFailedError` when the job failed (it was refunded; `error.job` is the job)
 and `JobTimeoutError` when the time is up (the job keeps running — call `wait()` again).
 
+5 credits per started minute plus 6 per minute for each translation. Kurmanji (`kmr`) and Badini
+(`bad`) work as the spoken language and as translations — as the spoken language they must be
+named (`language="kmr"`); detection does not find them.
+
+### Burned-in subtitles
+
+An MP4 with one language drawn into the picture. Free. The upload has to be kept for it, so say so
+when you create the project:
+
+```python
+job = client.subtitles.create("talk.mp4", translate=["ckb"], keep_media=True)
+job = client.subtitles.wait(job.id)            # job.media_kept, job.media_expires_at (72 hours)
+
+client.subtitles.burn(
+    job.id,
+    "ckb",                # "original" (default) or any ready track
+    size="medium",        # small | medium | large
+    look="outline",       # outline | box (text on a dark band)
+    position="bottom",    # bottom | top
+    speakers=False,       # lead each speaker's turn with their name
+)
+burn = client.subtitles.wait_burn(job.id)      # SubtitleBurn: status, progress, url, error
+client.subtitles.download_burn(job.id, "talk.ckb.burned.mp4")
+```
+
+`get_burn(job_id)` gives the state at any time (`status == "none"` when no burn was started). Video
+only, up to 30 minutes; the API answers 400 (`BadRequestError`) when the project was not started
+with `keep_media=True` and 429 (`RateLimitError`) while another burn of your organization is
+running. `wait_burn()` raises `JobFailedError` when the burn failed. Like a dub, the file is
+downloaded only from the API's own host and without the API key.
+
 ## Dubbing
 
 ```python
@@ -205,6 +252,82 @@ client.dub.wait(job.id)
 client.dub.list()
 client.dub.delete(job.id)
 ```
+
+250 credits per started minute, refunded in full if the dub fails. `source` and `target` take
+Kurmanji (`kmr`) and Badini (`bad`) too; as the spoken language they must be named
+(`source="kmr"`), detection does not find them.
+
+## Webhooks
+
+Instead of polling, let Vekol tell you when a job is finished. Save one https address for your
+organization on the [developer page](https://vekol.krd/developer); Vekol then POSTs a JSON event to
+it whenever an API job finishes or fails:
+
+```json
+{ "id": "evt_…", "type": "subtitles.completed", "createdAt": "2027-01-15T08:00:00.000Z", "data": { … } }
+```
+
+| `type` | `data` | typed view |
+|---|---|---|
+| `subtitles.completed`, `subtitles.failed` | the project, as `subtitles.get()` returns it | `event.subtitle_job` |
+| `subtitles.translation.completed`, `subtitles.translation.failed` | the project, plus `translation` | `event.subtitle_job`, `event.translation` |
+| `subtitles.burn.completed`, `subtitles.burn.failed` | the project, plus `burn` | `event.subtitle_job`, `event.burn` (with `.language`) |
+| `dub.completed`, `dub.failed` | the dub, as `dub.get()` returns it | `event.dub_job` |
+| `webhook.test` | sent by the test button on the developer page | — |
+
+Every request carries `X-Vekol-Event`, `X-Vekol-Delivery` and `X-Vekol-Signature`. Check the
+signature with `verify_webhook` before you believe a request. It is a plain function: no client, no
+API key, standard library only — just the signing secret (`whsec_…`) from the developer page.
+
+```python
+import os
+from vekol import verify_webhook, WebhookVerificationError
+
+SECRET = os.environ["VEKOL_WEBHOOK_SECRET"]
+seen = set()   # use your database in production
+
+
+def handle_vekol_webhook(raw_body: bytes, headers) -> int:
+    """Returns the HTTP status to answer with. Works with any framework."""
+    try:
+        event = verify_webhook(raw_body, headers.get("X-Vekol-Signature"), SECRET)
+    except WebhookVerificationError:
+        return 400
+    delivery = headers.get("X-Vekol-Delivery")   # the same for every retry of this event
+    if delivery not in seen:
+        seen.add(delivery)
+        if event.type == "dub.completed":
+            queue.enqueue("fetch_dub", event.dub_job.id)   # do the slow work later
+    return 204
+```
+
+```python
+# Flask
+@app.post("/vekol/webhook")
+def vekol_webhook():
+    return "", handle_vekol_webhook(request.get_data(), request.headers)
+
+# FastAPI
+@app.post("/vekol/webhook")
+async def vekol_webhook(request: Request):
+    return Response(status_code=handle_vekol_webhook(await request.body(), request.headers))
+```
+
+- Pass the **raw** body (`request.get_data()` / `await request.body()`), not `request.json` put
+  back into text: the signature is over the bytes that were sent.
+- `verify_webhook(payload, signature, secret, tolerance=300)` checks the HMAC-SHA256 signature in
+  constant time and refuses a time stamp more than `tolerance` seconds from now, so a recorded
+  request cannot be played back later. It returns a `WebhookEvent` (`id`, `type`, `created_at`,
+  `data`) or raises `WebhookVerificationError`.
+- Answer with a 2xx within 10 seconds. Anything else is tried again after 30 seconds, 5 minutes and
+  30 minutes, so the same event can arrive more than once: **de-duplicate on `X-Vekol-Delivery`**
+  (or `event.id`) and do slow work after answering.
+- **Keep a slow poll as a fallback** (say, `get()` every few minutes for jobs still open): if your
+  server was down for all four attempts, the event is not sent again.
+- The links in `data` (`fileUrl`, `burn.url`) are signed and short-lived; `dub.download(job_id, path)`
+  and `subtitles.download_burn(job_id, path)` always fetch a fresh one.
+
+The wire format is described in [docs/webhooks.md](https://github.com/Revge/vekol-sdk/blob/main/docs/webhooks.md).
 
 ## Spending limit
 
@@ -263,7 +386,8 @@ except vekol.APIConnectionError:
 | `UnexpectedRedirectError` | any 3xx (never followed) |
 | `APIConnectionError`, `APITimeoutError` | network trouble |
 | `APIResponseValidationError` | an answer that is not what the contract says |
-| `JobFailedError`, `JobTimeoutError` | from `wait()` |
+| `JobFailedError`, `JobTimeoutError` | from `wait()` and `wait_burn()` |
+| `WebhookVerificationError` | `verify_webhook()` refused a request: bad or missing signature, old time stamp, not an event |
 
 All inherit from `VekolError` and carry `status`, `message`, `error_code`, `method`, `url` and,
 for paid calls, the `idempotency_key` that was sent. The API
@@ -289,8 +413,9 @@ no second charge. That makes a lost answer safe to ask for again.
 | A TTS stream cut after audio started | Never |
 
 Which calls carry a key: `tts.create`, `tts.stream`, `stt.transcribe`, `translate`, `spell`,
-`grammar`, `ocr`, `voices.create`, `subtitles.create`, `subtitles.translate`, `dub.create` and
-`dub.update_lines`. Calls without one are retried only where repeating is harmless anyway: every
+`grammar`, `ocr`, `voices.create`, `subtitles.create`, `subtitles.translate`, `dub.create`,
+`dub.update_lines` and `subtitles.burn` (free, but a second start must not begin a second burn).
+Calls without one are retried only where repeating is harmless anyway: every
 `GET` and `DELETE`, one piece of a chunked upload and `stt.realtime`. Making a stream token carries
 no key and is not repeated after it may have reached the server.
 
@@ -360,6 +485,8 @@ that carry a file. All can be set on the client or with `with_options(...)`.
   and the request for them does not carry the API key.
 - Files are written only to paths you pass; no local path is ever derived from a server answer.
 - Answers are read with size limits; large downloads go to disk, not to memory.
+- `verify_webhook` compares signatures in constant time and never puts the signing secret in an
+  error message. Keep that secret on your server, like the API key.
 - Live sessions: the key goes in the handshake header (never the URL), every server message is
   validated, messages over 1 MB are refused.
 

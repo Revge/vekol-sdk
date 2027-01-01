@@ -13,8 +13,8 @@ JSON body — the same fields as `POST /v1/tts`, plus `format`:
 | field | type | notes |
 |---|---|---|
 | `text` | string, required | ≤ 20,000 chars; `[happy]…[/happy]`, `[pause 1s]` tags as in `/v1/tts` |
-| `voice` | string | a voice name (`aryan`, `shilan`, `grace`, …) or a custom voice id |
-| `language` | string | `ckb` (default) \| `ar` \| `en` \| `auto` — ignored when `voice` is a named voice |
+| `voice` | string | a voice name (`aryan`, `shilan`, `baran`, `grace`, …) or a custom voice id |
+| `language` | string | `ckb` (Sorani, default) \| `kmr` (Kurmanji, Latin letters) \| `bad` (Badini, Arabic letters) \| `ar` \| `en` \| `auto` — a named voice sets the language itself, except that the Kurmanji voices (`baran`, `serhad`, `renas`, `welat`, `ciwan`, `berfin`, `zelal`) speak Badini with `bad` |
 | `quality` | string | `fast` \| `balanced` \| `high` |
 | `speed` | number | 0.5 – 2.0 |
 | `format` | string | `mp3` (default) \| `pcm` \| `wav` |
@@ -45,7 +45,8 @@ synthesis; the charge stays.
   `…/v1/stt/stream?token=<token>`. A token works once and for 60 seconds. Never put the
   API key itself in a browser or in a URL.
 
-Query parameters: `language` = `ckb` (default) | `ar` | `en`; `partials` = `true`
+Query parameters: `language` = `ckb` (default) | `kmr` | `bad` | `ar` | `en` (Kurmanji and
+Badini are never detected — choose them); `partials` = `true`
 (default) | `false`; `silence_ms` = 300 – 2000 (default 600) — the pause that ends a
 phrase.
 

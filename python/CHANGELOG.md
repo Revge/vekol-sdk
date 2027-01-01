@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- **Kurmanji and Badini.** `kmr` and `bad` are documented as `language` for text-to-speech (voices
+  `baran`, `serhad`, `renas`, `welat`, `ciwan`, `berfin`, `zelal`; with `language="bad"` they speak
+  Badini), speech-to-text (files and live) and as spoken and target languages for subtitles and
+  dubbing. Language arguments were already free strings, so nothing changes in behaviour.
+- **Burned-in subtitles.** `subtitles.create(..., keep_media=True)` keeps the upload for 72 hours
+  (`SubtitleJob.media_kept`, `.media_expires_at`); `subtitles.burn()`, `get_burn()`, `wait_burn()`
+  and `download_burn()` make and fetch the MP4 (`SubtitleBurn`). Free.
+- **Webhooks.** `vekol.verify_webhook(payload, signature, secret, tolerance=300)` checks the
+  `X-Vekol-Signature` of a webhook request (standard library only, no client or key needed) and
+  returns a `WebhookEvent`; `WebhookVerificationError` when it does not pass.
+- The README states the current prices.
+
 ## 0.2.0
 
 - Every paid call is sent with an `Idempotency-Key` (a fresh key per call, the same key for each

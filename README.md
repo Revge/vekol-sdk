@@ -18,7 +18,9 @@ text-to-speech, speech-to-text, translation, spelling, grammar, OCR, subtitles a
 | `js/` | `vekol` (npm) | `npm install vekol` |
 | `mcp/` | `vekol-mcp` (npm) | `npx -y vekol-mcp` — Vekol as tools inside AI assistants |
 
-`docs/streaming-api.md` is the contract for streaming text-to-speech and live speech-to-text.
+`docs/streaming-api.md` is the contract for streaming text-to-speech and live speech-to-text,
+`docs/subtitles-burn.md` for videos with burned-in subtitles, and `docs/webhooks.md` for webhooks
+(events, signature, retries).
 Each folder builds and tests on its own; see its README. Security reports: info@vekol.krd.
 
 ## Author

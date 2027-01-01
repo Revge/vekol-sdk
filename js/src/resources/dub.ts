@@ -50,7 +50,7 @@ export interface DubLines {
 export interface DubCreateOptions extends MediaUploadOptions {
   /** Language to dub into: `ckb`, `kmr`, `bad`, `ar`, `ar-iq`, `en`, `fa`, `tr` … */
   target: string;
-  /** The spoken language. Default: detect. */
+  /** The spoken language. Default: detect. Kurmanji (`kmr`) and Badini (`bad`) are never detected — name them. */
   source?: string;
   /** `actor` (default) keeps each speaker's own voice; `native` uses a native voice. */
   voice?: 'actor' | 'native';
